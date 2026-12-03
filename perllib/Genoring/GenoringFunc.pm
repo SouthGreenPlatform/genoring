@@ -4147,6 +4147,12 @@ sub GenerateDockerComposeFile {
 
   my $compose = {
     'services' => {},
+    # Prevent Docker Compose from creating or starting containers when it is
+    # not run through genoring.pl (which sets GENORING_RUNNING): required
+    # environment variables would be missing and hooks would not be applied.
+    # Note: commands working on existing containers (ps, logs, exec, stop,
+    # down, ...) are not blocked.
+    'x-genoring-guard' => '${GENORING_RUNNING:?This GenoRing instance must be managed using genoring.pl script (see README.md). If you know what you are doing, use "perl genoring.pl shell -local" to get a shell with GenoRing environment variables set}',
   };
   if ($Genoring::COMPATIBILITY =~ /\bdc1\b/) {
     $compose->{'version'} = '3.7';

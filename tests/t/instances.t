@@ -18,7 +18,7 @@ use File::Temp qw(tempdir);
 use FindBin;
 use lib "$FindBin::Bin/../../perllib";
 use Genoring;
-use Test::More tests => 137;
+use Test::More tests => 138;
 
 sub write_file {
   my ($path, $content) = @_;
@@ -151,6 +151,11 @@ open($null_fh, '>', File::Spec->devnull()) or die "Cannot open null device: $!";
   local *STDOUT = $null_fh;
   GenerateDockerComposeFile();
   my $compose = Genoring::ReadYaml($Genoring::DOCKER_COMPOSE_FILE)->[0];
+  like(
+    $compose->{'x-genoring-guard'} // '',
+    qr/^\$\{GENORING_RUNNING:\?[^}]+\}$/,
+    'Docker Compose file requires GENORING_RUNNING'
+  );
   ok(!exists($compose->{'services'}->{'genoring-proxy'}->{'ports'}), 'Ports (including merged ones) are removed');
   is(Genoring::ReadYaml($Genoring::CONFIG_FILE)->[0]->{'no_exposed_ports'}, 1, 'Setting preserved after generation');
 

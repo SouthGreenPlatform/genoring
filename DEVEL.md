@@ -566,7 +566,13 @@ important. Comment lines starting with '#' are supported.
 ### Shell with GenoRing environment variables
 If you try to run directly "docker compose up -d" from the shell, it will
 fail because GenoRing sets a couple of environment variables that are
-required by Docker Compose to run a GenoRing project. If you want to be able to
+required by Docker Compose to run a GenoRing project. The generated
+"docker-compose.yml" file contains a guard ("x-genoring-guard" key) that
+requires the "GENORING_RUNNING" environment variable (set by genoring.pl): the
+Docker Compose commands that create or (re)build containers ("up", "create",
+"run", "build", "pull") are refused with an explicit message when it is not
+set. Commands working on existing containers ("ps", "logs", "exec", "stop",
+"start", "restart", "down") are not blocked. If you want to be able to
 run the command above, there is a workaround: you can ask GenoRing to provide
 a local shell prompt with the environment variables set. Use the command:
 
