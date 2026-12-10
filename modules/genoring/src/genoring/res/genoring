@@ -385,50 +385,239 @@ EOF
   log "...OK (Drupal setup)."
 }
 
-# Update CMS and modules.
-update_cms()
+# Directory of the pre-update backup (Composer files and database dump).
+update_backup_dir="/backups/preupdate/genoring"
+
+# Adds a feedback line to the GenoRing report file (if provided by the
+# GenoRing framework through GENORING_REPORT_FILE, see genoring.pl
+# ApplyLocalHooks documentation). Usage: report <type> <message>
+# Types: status, available, updated, info, warning, error.
+report()
 {
-  log "Updating Drupal..."
-  # Check if updates could run well.
-  # @todo Maybe check free disk space as well?
-  if composer update --no-interaction --with-all-dependencies --dry-run; then
-    # Set Drupal offline.
-    drush -y state:set system.maintenance_mode 1 --input-format=integer
-    # Backup DB.
-    log "* Backup Drupal..."
-    drush -y archive:dump --destination=/backups/preupdate_backup.tar.gz --overwrite
-    if [ $? -ne 0 ]; then
-      log "  ...FAILED to backup, aborting update."
-      log "...ERROR!"
-      log_error "ERROR: Unable to create a backup before updating!"
-      exit 1
+  if [ -n "$GENORING_REPORT_FILE" ]; then
+    printf '%s: %s\n' "$1" "$2" >>"$GENORING_REPORT_FILE" 2>/dev/null
+  fi
+}
+
+# Runs a command, logs its output and returns its exit status.
+run_logged()
+{
+  run_output_file=$(mktemp)
+  "$@" >"$run_output_file" 2>&1
+  run_status=$?
+  tee -a "$setup_log" <"$run_output_file"
+  # Keep the end of the output for error reports.
+  run_last_output=$(tail -n 10 "$run_output_file")
+  rm -f "$run_output_file"
+  return $run_status
+}
+
+# Runs a Composer update for the given scope ("all": Drupal core and
+# extensions, "core": Drupal core only) with optional extra Composer arguments.
+composer_update()
+{
+  composer_scope="$1"
+  shift
+  if [ "$composer_scope" = "core" ]; then
+    composer update 'drupal/core-*' --with-all-dependencies --no-interaction "$@"
+  else
+    composer update --with-all-dependencies --no-interaction "$@"
+  fi
+}
+
+# Outputs the package operations a Composer update of the given scope would
+# perform (one per line, ie. "Upgrading drupal/core (11.1.0 => 11.1.2)").
+# Returns a non-zero code if Composer can not resolve the update.
+pending_updates()
+{
+  pending_output=$(composer_update "$1" --dry-run 2>&1)
+  pending_status=$?
+  printf '%s\n' "$pending_output" >>"$setup_log"
+  if [ $pending_status -ne 0 ]; then
+    printf '%s\n' "$pending_output" >&2
+    return $pending_status
+  fi
+  printf '%s\n' "$pending_output" \
+    | grep -E '^ *- (Upgrading|Downgrading|Installing|Removing) ' \
+    | sed 's/^ *- //' \
+    | sort -u
+  return 0
+}
+
+# Reports each line of the given text with the given report type.
+report_lines()
+{
+  report_type="$1"
+  printf '%s\n' "$2" | while IFS= read -r report_line; do
+    if [ -n "$report_line" ]; then
+      report "$report_type" "$report_line"
     fi
+  done
+}
+
+# Backups what an update may change: Composer files and database.
+backup_before_update()
+{
+  log "* Backup Drupal (Composer files and database)..."
+  rm -rf "$update_backup_dir"
+  if mkdir -p "$update_backup_dir" \
+    && cp /opt/drupal/composer.json /opt/drupal/composer.lock "$update_backup_dir/" \
+    && run_logged drush -y sql:dump --gzip --result-file="$update_backup_dir/database.sql"; then
     log "  ...OK (backup)."
-    touch "$disable_healthcheck"
-    update_failed=0
-    if composer update --no-interaction --with-all-dependencies && drush -y updb; then
-      rm -f "$disable_healthcheck"
-      log "...OK (update)."
-    else
-      update_failed=1
-      # Restore DB backup.
-      log "...ERROR!"
-      log_error "ERROR: Drupal update failed! Restoring backup..."
-      if drush -y archive:restore /backups/preupdate_backup.tar.gz \
-        && rm -rf /opt/drupal/vendor \
-        && composer install --no-interaction; then
-        log "...OK (restoring)."
-      else
-        log_error "ERROR: Failed to restore Drupal backup!"
-      fi
-      rm -f "$disable_healthcheck"
-    fi
-    # Set Drupal back online.
-    drush -y state:set system.maintenance_mode 0 --input-format=integer
-    if [ $update_failed -gt 0 ]; then
+    return 0
+  fi
+  log_error "ERROR: Unable to create a backup before updating!"
+  return 1
+}
+
+# Restores the state saved by backup_before_update. Composer is used to restore
+# the previous code (core, extensions and libraries) before Drush is used to
+# restore the database, so Drush works even if the update broke it.
+rollback_update()
+{
+  log "* Rolling back Drupal update..."
+  if cp "$update_backup_dir/composer.json" "$update_backup_dir/composer.lock" /opt/drupal/ \
+    && run_logged composer install --no-interaction \
+    && run_logged drush -y sql:drop \
+    && gunzip -c "$update_backup_dir/database.sql.gz" | drush sql:cli >>"$setup_log" 2>&1 \
+    && run_logged drush -y cache:rebuild; then
+    log "  ...OK (rollback)."
+    return 0
+  fi
+  log_error "ERROR: Failed to roll back Drupal update!"
+  return 1
+}
+
+# Applies a Composer update of the given scope and the database updates, then
+# checks Drupal can still bootstrap.
+apply_update()
+{
+  log "* Updating Drupal ($1)..."
+  if run_logged composer_update "$1" \
+    && run_logged drush -y updatedb \
+    && run_logged drush -y cache:rebuild \
+    && [ "$(drush status --field=bootstrap 2>/dev/null)" = "Successful" ]; then
+    log "  ...OK (update $1)."
+    return 0
+  fi
+  log_error "ERROR: Drupal update ($1) failed!"
+  report error "Drupal update ($1) failed. Last output lines:"
+  report_lines error "$run_last_output"
+  return 1
+}
+
+# Checks for available Drupal core and extensions updates.
+check_updates()
+{
+  log "Checking for Drupal updates..."
+  if ! check_pending=$(pending_updates all); then
+    report warning "Composer can not resolve a full update (Drupal core and extensions)."
+    if ! check_pending=$(pending_updates core); then
+      report error "Composer can not resolve a Drupal core update."
+      log_error "ERROR: Unable to check for Drupal updates!"
       return 1
     fi
   fi
+  if [ -z "$check_pending" ]; then
+    log "...OK (Drupal is up-to-date)."
+    report status unchanged
+  else
+    log "Available updates:" "$check_pending"
+    report_lines available "$check_pending"
+    report status available
+  fi
+  return 0
+}
+
+# Update CMS and modules.
+# Updates Drupal core and extensions. If it fails, the site is rolled back and
+# an update of Drupal core only is tried. If it fails again, the site is rolled
+# back and an error is returned. Feedback is given through report() and the
+# reported status is "unchanged", "updated", "partial" (Drupal core updated or
+# up-to-date but extensions could not be updated) or "failed".
+update_cms()
+{
+  log "Updating Drupal..."
+  # @todo Maybe check free disk space as well?
+  update_scope="all"
+  if ! update_pending=$(pending_updates all); then
+    log "  Composer can not resolve a full update, trying Drupal core only..."
+    report warning "Composer can not resolve a full update (Drupal core and extensions): only Drupal core will be updated."
+    update_scope="core"
+    if ! update_pending=$(pending_updates core); then
+      log_error "ERROR: Composer can not resolve a Drupal core update!"
+      report error "Composer can not resolve a Drupal core update."
+      report status failed
+      return 1
+    fi
+  fi
+  if [ -z "$update_pending" ]; then
+    log "...OK (Drupal is up-to-date)."
+    if [ "$update_scope" = "core" ]; then
+      report status partial
+    else
+      report status unchanged
+    fi
+    return 0
+  fi
+
+  # Backup and set Drupal offline.
+  if ! backup_before_update; then
+    report error "Unable to create a backup before updating."
+    report status failed
+    return 1
+  fi
+  maintenance_mode=$(drush state:get system.maintenance_mode 2>/dev/null)
+  drush -y state:set system.maintenance_mode 1 --input-format=integer
+  touch "$disable_healthcheck"
+
+  update_status="failed"
+  if apply_update "$update_scope"; then
+    report_lines updated "$update_pending"
+    if [ "$update_scope" = "all" ]; then
+      update_status="updated"
+    else
+      update_status="partial"
+    fi
+  elif ! rollback_update; then
+    report error "Drupal update ($update_scope) failed and the rollback failed."
+    update_status="broken"
+  elif [ "$update_scope" = "all" ]; then
+    report warning "Drupal core and extensions update failed (rolled back): trying Drupal core only."
+    if ! update_pending=$(pending_updates core); then
+      report error "Composer can not resolve a Drupal core update."
+    elif [ -z "$update_pending" ]; then
+      report info "Drupal core is up-to-date."
+      update_status="partial"
+    elif apply_update core; then
+      report_lines updated "$update_pending"
+      update_status="partial"
+    elif ! rollback_update; then
+      report error "Drupal core update failed and the rollback failed."
+      update_status="broken"
+    else
+      report error "Drupal core update failed (rolled back)."
+    fi
+  else
+    report error "Drupal core update failed (rolled back)."
+  fi
+
+  # Restore previous maintenance mode.
+  drush -y state:set system.maintenance_mode "${maintenance_mode:-0}" --input-format=integer
+  rm -f "$disable_healthcheck"
+
+  case "$update_status" in
+    updated|partial)
+      log "...OK ($update_status)."
+      report status "$update_status"
+      return 0
+      ;;
+    *)
+      log_error "ERROR: Drupal update failed!"
+      report status failed
+      return 1
+      ;;
+  esac
 }
 
 # Start GenoRing in daemon mode.
@@ -678,12 +867,14 @@ restore()
 
   # First we extract backuped source code of Drupal in a different directory to
   # avoid removing libraries used by Drush for this opeation. Then we copy
-  # restored files to current Drupal, remove restore temp dir and update the
-  # composer libraries. Finally, we restore the rest (database and files).
+  # restored files to current Drupal, remove restore temp dir and reinstall the
+  # composer libraries from the restored lock file (an update would install
+  # newer versions than the backed up ones). Finally, we restore the rest
+  # (database and files).
   if ! drush -y archive:restore --code --overwrite --destination-path /tmp/drupal_res "/backups/$1/genoring/archive.tar.gz" \
     || ! cp -R /tmp/drupal_res/* /opt/drupal \
     || ! rm -rf /tmp/drupal_res \
-    || ! composer update --no-interaction \
+    || ! composer install --no-interaction \
     || ! drush -y archive:restore  --db --files --overwrite "/backups/$1/genoring/archive.tar.gz"; then
     log_error "ERROR: Failed to restore site backup!"
     exit 1
@@ -757,9 +948,16 @@ Available commands:
     Runs a shell command. Using 'genoring command ...' rather than the shell
     command directly allows genoring core replacement to handle and replaces
     some specific commands such as drush commands or composer commands.
+  check_updates:
+    Checks if Drupal CMS or extensions updates are available. When the
+    GENORING_REPORT_FILE environment variable is set, available updates and
+    the status ('available' or 'unchanged') are reported in that file.
   update:
-    Performs Drupal CMS and extensions updates. Handles site backup and restore
-    in case of update failure.
+    Performs Drupal CMS and extensions updates. If it fails, the site is rolled
+    back and Drupal CMS only is updated. If it fails again, the site is rolled
+    back and an error is returned. When the GENORING_REPORT_FILE environment
+    variable is set, applied updates, warnings, errors and the status
+    ('unchanged', 'updated', 'partial' or 'failed') are reported in that file.
   offline:
     Sets the site offline and displays a maintenance message.
   online:
@@ -800,6 +998,9 @@ case "$cmd" in
     ;;
   restore)
     restore "$@"
+    ;;
+  check_updates)
+    check_updates "$@"
     ;;
   update)
     update_cms "$@"

@@ -20,7 +20,7 @@ genoring.pl - Manages GenoRing platform.
   | enablealt <MODULE> <SERVICE> | disablealt <MODULE> <SERVICE>
   | toexternal <SERVICE> <IP|host> | togenoring <SERVICE> [ALTERNATIVE]
   | attach <DIRECTORY> | detach <PROJECT> | instances
-  | update [MODULE] | upgrade [MODULE]
+  | update [MODULE...] [-f] | upgrade [MODULE]
   | backup [BKNAME] | restore [BKNAME] | clearcache | build <MODULE> <SERVICE> [-no-cache]
   | shell [SERVICE] [-cmd=<COMMAND>] [-local]
   | exportvolume <VOLUME> [ARCHIVE.tar.gz]
@@ -510,16 +510,49 @@ clearcache hooks. Container hooks are run only in running services.
 
 =head4 Syntax
 
-  perl genoring.pl update
+  perl genoring.pl update [MODULE...] [-f]
 
 =head4 Description
 
-Updates GenoRing or a given GenoRing module. "Update" will update the software
-and the data managed by GenoRing or the given module. "update" deals with what
-is managed by the GenoRing module itself while "upgrade" deals with the version
-of the GenoRing module: for instance, "updating" GenoRing core will update
-Drupal modules while upgrading will change the version of GenoRing used which
-may bring new features or a different behavior of the GenoRing platform.
+Updates GenoRing or the given GenoRing modules. "Update" will update the
+software and the data managed by GenoRing or the given modules. "update" deals
+with what is managed by the GenoRing module itself while "upgrade" deals with
+the version of the GenoRing module: for instance, "updating" GenoRing core will
+update Drupal core and extensions while upgrading will change the version of
+GenoRing used which may bring new features or a different behavior of the
+GenoRing platform. The GenoRing framework itself is not updated.
+
+The update process is designed to be run unattended (ie. by a cron job):
+
+=over 4
+
+=item * modules are first asked if updates are available ("update-check"
+hooks): if nothing needs to be updated, GenoRing is not stopped;
+
+=item * GenoRing is backed up, updated in backend mode and its services are
+verified in their previous running mode;
+
+=item * on failure, GenoRing is restored from the backup. If the restoration
+fails, the backup is kept and further updates are blocked until the file
+"reports/update-blocked.txt" is removed by an admin;
+
+=item * a report is saved in the "reports" directory and the admin can be
+notified (see the "notifications" section of the instance "config.yml" file and
+README.md).
+
+=back
+
+The "-f" flag forces updates even if no update was reported as available and
+ignores the update blocker file.
+
+Exit codes: 0 when the update succeeded (even partially) or when there was
+nothing to update, 1 when the update failed and GenoRing was restored, 2 when
+GenoRing could not be restored or updates are blocked, and 75 when another
+GenoRing operation is already running on the instance.
+
+Cron example (daily at 3:30):
+
+  30 3 * * * cd /path/to/genoring && perl genoring.pl update -yes >>reports/cron.log 2>&1
 
 
 =head3 upgrade
@@ -1068,6 +1101,18 @@ if (!-e "$Genoring::GENORING_DIR/agreed.txt") {
   }
 }
 
+# Prevent concurrent operations on the instance (ie. an automatic update
+# launched by a cron job while an admin is enabling a module).
+if ($command && ($command =~ m/^(?:start|online|offline|backend|stop|reset|reinit(?:ialize)?|update|upgrade|setup|enable|disable|uninstall|backup|restore|clearcache|build|compile|en(?:able)?alt(?:ernative)?|dis(?:able)?alt(?:ernative)?|toexternal|tolocal|togenoring|todocker|attach|detach|localhooks|containerhooks|exportvolume|importvolume)$/i)) {
+  my ($locked, $holder) = AcquireInstanceLock(join(' ', $command, @arguments));
+  if (!$locked) {
+    $holder ||= "unknown\n";
+    $holder =~ s/^/  /mg;
+    warn "ERROR: Another GenoRing operation is already running on this instance:\n${holder}Please wait for it to complete and try again.\n";
+    exit(75);
+  }
+}
+
 # Change debug mode if requested/forced.
 $g_debug ||= exists($g_flags->{'debug'}) ? $g_flags->{'debug'} : 0;
 
@@ -1232,6 +1277,9 @@ if ($g_flags->{'network'}
   }
 }
 
+# Command exit code.
+my $exit_code = 0;
+
 # Managed instances processing.
 my $managed_failures = 0;
 my @managed_flags;
@@ -1332,7 +1380,13 @@ elsif ($command =~ m/^update$/i) {
     warn "GenoRing needs to be setup first.\n";
     exit(1);
   }
-  Update(@arguments);
+  my $report = Update(@arguments);
+  my %exit_codes = (
+    'failed' => 1,
+    'critical' => 2,
+    'blocked' => 2,
+  );
+  $exit_code = $exit_codes{$report->{'status'}} || 0;
 }
 elsif ($command =~ m/^upgrade$/i) {
   # Check if installed.
@@ -1520,7 +1574,7 @@ if ($managed_failures) {
   exit(1);
 }
 
-exit(0);
+exit($exit_code);
 
 __END__
 # CODE END

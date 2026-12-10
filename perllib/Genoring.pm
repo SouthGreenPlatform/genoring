@@ -40,6 +40,9 @@ GetServiceNetworks EnsureNetworks SetExposedPorts GetReverseProxyAddresses
 GetInstanceProxyConfig AttachInstance DetachInstance RefreshManagedInstances
 ListManagedInstances RunManagedInstances GetBasePath SetBasePath
 RestrictPermissions SecureInstanceFiles GetProxyServer GetProxyService
+AcquireInstanceLock ReleaseInstanceLock VerifyOperations PreserveOperationBackup
+FormatUpdateReport WriteUpdateReport Notify StartHookReports StopHookReports
+ParseHookReport
 
 =head1 DESCRIPTION
 
@@ -87,6 +90,9 @@ our @EXPORT = qw(
   GetInstanceProxyConfig AttachInstance DetachInstance RefreshManagedInstances
   ListManagedInstances RunManagedInstances GetBasePath SetBasePath
   RestrictPermissions SecureInstanceFiles GetProxyServer GetProxyService
+  AcquireInstanceLock ReleaseInstanceLock VerifyOperations PreserveOperationBackup
+  FormatUpdateReport WriteUpdateReport Notify StartHookReports StopHookReports
+  ParseHookReport
 );
 # Init $NULL.
 $Genoring::NULL = ('Win32' eq GetOs()) ? 'nul' : '/dev/null';

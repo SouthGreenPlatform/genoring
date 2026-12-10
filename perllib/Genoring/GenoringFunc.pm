@@ -35,6 +35,7 @@ use CPAN::Meta::YAML;
 use Cwd qw( abs_path getcwd );
 use Data::Dumper;
 use Digest::SHA;
+use Fcntl qw( :flock );
 use File::Basename;
 use File::Copy;
 use File::Path qw( make_path remove_tree );
@@ -97,6 +98,17 @@ directory, and the git command should be available. If not defined, it means no
 checks were done yet using IsGitAvailable. This global variable should not be
 used, insted use IsGitAvailable().
 
+B<$_g_hook_reports>: (array ref)
+
+When defined, hook reports (see ApplyLocalHooks() and ApplyContainerHooks()) are
+collected into that array. See StartHookReports() and StopHookReports(). Should
+not be used directly.
+
+B<$_g_lock_fh>: (file handle)
+
+File handle of the instance lock file when the lock is held by the current
+process. See AcquireInstanceLock(). Should not be used directly.
+
 =cut
 
 our $g_debug = $Genoring::DEBUG;
@@ -108,6 +120,8 @@ our $_g_services = {};
 our $_g_volumes = {};
 our $_g_modules_info = {};
 our $_g_git_available = undef;
+our $_g_hook_reports = undef;
+our $_g_lock_fh = undef;
 
 
 
@@ -4351,7 +4365,22 @@ sub PrepareOperations {
 
   # Make a backup.
   if (!$context->{'skip_backup'}) {
-    Backup('operation', undef, 1);
+    eval {
+      Backup('operation', undef, 1);
+    };
+    if ($@) {
+      my $backup_error = $@;
+      # Nothing has been changed yet: put GenoRing back in its previous mode
+      # rather than leaving it stopped.
+      warn "ERROR: Failed to backup GenoRing before the operation! Restoring previous running mode...\n";
+      eval {
+        EndOperations($context);
+      };
+      if ($@) {
+        warn "ERROR: Failed to restore GenoRing previous running mode!\n$@\n";
+      }
+      die "ERROR: Operation aborted: unable to backup GenoRing.\n$backup_error\n";
+    }
   }
 
   return $context;
@@ -4463,7 +4492,9 @@ sub PerformContainerOperations {
 
     # Apply docker hooks of each enabled module service for each
     # enabled module service (ie. modules/"svc1"/hooks/${hook}_"svc2".sh).
-    print "  - Applying service hooks" . ($module ? " ($module)" : '') . "...\n";
+    print "  - Applying service hooks"
+      . ($module ? ' (' . (ref($module) ? join(', ', @$module) : $module) . ')' : '')
+      . "...\n";
     my @container_hooks = sort {
         my $ao = $container_hooks->{$a}->{'order'} || 0;
         my $bo = $container_hooks->{$b}->{'order'} || 0;
@@ -4574,9 +4605,110 @@ sub CleanupOperations {
 
     # Restore backups.
     if (!$context->{'skip_backup'}) {
-      Restore('operation');
+      eval {
+        Restore('operation');
+      };
+      if ($@) {
+        $context->{'restore_failed'} = $@;
+        warn "ERROR: Failed to restore GenoRing pre-operation backup!\n$@\n";
+        # Keep the backup safe: the next operation would overwrite it.
+        $context->{'preserved_backup'} = PreserveOperationBackup();
+      }
+      else {
+        $context->{'restored'} = 1;
+      }
+    }
+    else {
+      warn "WARNING: No pre-operation backup to restore (backup skipped).\n";
     }
   }
+}
+
+
+=pod
+
+=head2 VerifyOperations
+
+B<Description>: Verifies that GenoRing services are working after a
+successful operation. GenoRing is started in the running mode it had before the
+operation (or in backend mode if it was stopped) and all enabled modules must
+reach their ready state. If they do not, the operation is marked as failed so
+that CleanupOperations() reverts it.
+
+B<ArgsCount>: 1
+
+=over 4
+
+=item $context: (hash ref) (R)
+
+The operation context.
+
+=back
+
+B<Return>: (nothing)
+
+=cut
+
+sub VerifyOperations {
+
+  my ($context) = @_;
+  return if $context->{'failed'};
+
+  my ($operation_mode, $current_mode) = (
+    $context->{'operation_mode'},
+    $context->{'current_mode'} || '',
+  );
+
+  eval {
+    print "- Verifying GenoRing services...\n";
+    if ('running' eq $current_mode) {
+      StartGenoring('online');
+    }
+    elsif ((('backend' eq $current_mode) || ('offline' eq $current_mode))
+      && ($current_mode ne $operation_mode)
+    ) {
+      StopGenoring();
+      StartGenoring($current_mode);
+    }
+    # Otherwise, services are already running in the operation (backend) mode.
+    WaitModulesReady(@{GetModules(1)});
+    $context->{'verified'} = 1;
+    print "  ...OK.\n";
+  };
+
+  if ($@) {
+    $context->{'failed'} = "Post-operation verification failed: GenoRing services are not ready.\n$@";
+  }
+}
+
+
+=pod
+
+=head2 PreserveOperationBackup
+
+B<Description>: Renames the pre-operation backup ("operation") so it will not
+be overwritten by a next operation. Used when an operation failed and the
+backup could not be restored automatically.
+
+B<ArgsCount>: 0
+
+B<Return>: (string)
+
+The new backup name or an empty string if the backup could not be renamed.
+
+=cut
+
+sub PreserveOperationBackup {
+  my $source = File::Spec->catdir($Genoring::SYSBACKUPS_DIR, 'operation');
+  return '' if !-d $source;
+  my $backup_name = localtime->strftime('operation_failed_%Y%m%dT%H%M%S');
+  my $target = File::Spec->catdir($Genoring::SYSBACKUPS_DIR, $backup_name);
+  if (!move($source, $target)) {
+    warn "WARNING: Failed to rename backup '$source' into '$target'!\n$!\n";
+    return '';
+  }
+  print "NOTE: Pre-operation backup kept as '$backup_name' (restore it with 'perl genoring.pl restore $backup_name').\n";
+  return $backup_name;
 }
 
 
@@ -4901,15 +5033,128 @@ sub GetAvailableVersions {
 
 =head2 Update
 
-B<Description>: Updates the GenoRing system or the specified module.
-
-B<ArgsCount>: 0-1
+B<Description>: Updates what is managed by the enabled GenoRing modules (ie.
+Drupal core and extensions for the "genoring" module), or only by the given
+modules. It is designed to be run unattended (ie. by a cron job):
 
 =over 4
 
-=item $module: (string) (O)
+=item 1.
 
-The module name is only this module should be updated.
+Updates are refused while an update blocker file exists (see
+$Genoring::UPDATE_BLOCKER_FILE), unless the "-f" flag is used.
+
+=item 2.
+
+Only modules providing "update" hooks are considered.
+
+=item 3.
+
+Modules providing "update-check" hooks are asked if updates are available.
+Modules reporting no available update are skipped (unless the "-f" flag is
+used). If no module needs an update, GenoRing is not stopped.
+
+=item 4.
+
+GenoRing is backed up ("operation" backup), "update" hooks are run in backend
+mode and GenoRing services are then verified in their previous running mode.
+
+=item 5.
+
+On failure, GenoRing is restored from the backup. If the restoration fails, the
+backup is preserved and an update blocker file is created.
+
+=item 6.
+
+A report is written in the instance reports directory and, depending on the
+instance config, the admin is notified (see Notify()).
+
+=back
+
+Hooks can give a feedback using report files (see ApplyLocalHooks()).
+
+B<ArgsCount>: 0-n
+
+=over 4
+
+=item @modules: (list of string) (O)
+
+Names of the modules to update. All enabled modules if empty.
+
+=back
+
+B<Return>: (hash ref)
+
+The update report. Its 'status' key contains the update global status:
+'unchanged' (nothing to update), 'updated' (all updates applied), 'partial'
+(some updates could not be applied, ie. Drupal extensions but the system works),
+'failed' (updates not applied, GenoRing restored to its previous state),
+'critical' (update failed and GenoRing could not be restored: manual
+intervention required) or 'blocked' (a previous critical failure has not been
+resolved).
+
+=cut
+
+sub Update {
+
+  my (@modules) = @_;
+  print 'Updating GenoRing' . (@modules ? ' module(s) ' . join(', ', @modules) : '') . "...\n";
+
+  my $report = {
+    'project' => GetProjectName(),
+    'host' => $ENV{'GENORING_HOST'} || '',
+    'started' => localtime->strftime('%Y-%m-%d %H:%M:%S'),
+    'requested' => [@modules],
+    'status' => 'unchanged',
+    'modules' => {},
+    'messages' => [],
+    'errors' => [],
+  };
+
+  eval {
+    _RunUpdate($report, @modules);
+  };
+  if ($@) {
+    # Errors occurring before any change (ie. invalid module, backup failure).
+    push(@{$report->{'errors'}}, "$@");
+    if ($report->{'status'} !~ m/^(?:critical|blocked)$/) {
+      $report->{'status'} = 'failed';
+    }
+  }
+  $report->{'ended'} = localtime->strftime('%Y-%m-%d %H:%M:%S');
+
+  my $report_text = FormatUpdateReport($report);
+  print "\n$report_text\n";
+  $report->{'file'} = WriteUpdateReport($report, $report_text);
+  Notify(
+    $report->{'status'},
+    '[GenoRing ' . $report->{'project'} . ($report->{'host'} ? ' - ' . $report->{'host'} : '') . '] Update ' . $report->{'status'},
+    $report_text,
+    $report->{'file'}
+  );
+
+  return $report;
+}
+
+
+=pod
+
+=head2 _RunUpdate
+
+B<Description>: Performs the update steps described in Update() and fills the
+given report.
+
+B<ArgsCount>: 1-n
+
+=over 4
+
+=item $report: (hash ref) (R)
+
+The update report to fill.
+
+=item @modules: (list of string) (O)
+
+Names of the modules to update. All enabled modules if empty.
 
 =back
 
@@ -4917,29 +5162,960 @@ B<Return>: (nothing)
 
 =cut
 
-sub Update {
+sub _RunUpdate {
+  my ($report, @modules) = @_;
 
-  my ($module) = @_;
-  if ($module) {
-    print "Updating GenoRing module '$module'...\n";
-  }
-  else {
-    print "Updating GenoRing...\n";
+  # Check if updates are blocked by a previous failure.
+  my $blocker_file = File::Spec->catfile($Genoring::REPORTS_DIR, $Genoring::UPDATE_BLOCKER_FILE);
+  if (-e $blocker_file) {
+    my $reason = '';
+    if (open(my $bfh, '<', $blocker_file)) {
+      local $/;
+      $reason = <$bfh> // '';
+      close($bfh);
+    }
+    if (!$g_flags->{'f'}) {
+      $report->{'status'} = 'blocked';
+      push(@{$report->{'messages'}},
+        "Updates are blocked: a previous update failed and GenoRing could not be restored automatically. Check the instance, then remove '$blocker_file' (or use the '-f' flag).",
+        $reason
+      );
+      return;
+    }
+    warn "WARNING: Update blocker file '$blocker_file' ignored (forced).\n";
   }
 
-  my $context = PrepareOperations();
-  $context->{'module'} = $module;
+  # Check modules.
+  my $enabled_modules = GetModules(1);
+  my %enabled_modules = map { $_ => 1 } @$enabled_modules;
+  foreach my $module (@modules) {
+    if (!$enabled_modules{$module}) {
+      die "ERROR: Update: Module '$module' is not enabled!\n";
+    }
+  }
+  my @selected = @modules ? @modules : @$enabled_modules;
+
+  # Only keep modules that have something to update.
+  my $services = GetServices();
+  my @candidates = grep { _HasModuleHook($_, 'update', $services) } @selected;
+  if (!@candidates) {
+    push(@{$report->{'messages'}}, 'No selected module provides update hooks: nothing to update.');
+    return;
+  }
+  foreach my $module (@candidates) {
+    _GetReportModule($report, $module)->{'status'} = 'unchanged';
+  }
+
+  # Check for available updates.
+  my @to_update = @candidates;
+  if (!$g_flags->{'f'}) {
+    @to_update = _GetModulesToUpdate($report, \@candidates, $services);
+    if (!@to_update) {
+      push(@{$report->{'messages'}}, 'Everything is up-to-date.');
+      return;
+    }
+  }
+  print "Modules to update: " . join(', ', @to_update) . "\n";
+  foreach my $module (@to_update) {
+    _GetReportModule($report, $module)->{'status'} = 'pending';
+  }
+
+  # Run update operations.
+  StartHookReports();
+  my $context = eval { PrepareOperations(); };
+  if ($@) {
+    StopHookReports();
+    die $@;
+  }
+  $context->{'module'} = [@to_update];
   $context->{'local_hooks'} = {
     'update' => {},
   };
   $context->{'container_hooks'} = {
     'update' => {},
   };
-
   PerformLocalOperations($context);
   PerformContainerOperations($context);
+  VerifyOperations($context);
+  _MergeHookReports($report, StopHookReports(), 'update');
   CleanupOperations($context);
-  EndOperations($context);
+  eval {
+    EndOperations($context);
+  };
+  if ($@) {
+    push(@{$report->{'errors'}}, "Failed to restore GenoRing running mode:\n$@");
+    $context->{'end_failed'} = 1;
+  }
+  $report->{'backup'} = $context->{'skip_backup'} ? '' : 'operation';
+
+  # Compute update statuses.
+  if ($context->{'failed'}) {
+    push(@{$report->{'errors'}}, $context->{'failed'});
+    foreach my $module (@to_update) {
+      _GetReportModule($report, $module)->{'status'} = 'failed';
+    }
+    if ($context->{'skip_backup'} || $context->{'restore_failed'}) {
+      $report->{'status'} = 'critical';
+      if ($context->{'restore_failed'}) {
+        push(@{$report->{'errors'}}, "Restoration failed:\n" . $context->{'restore_failed'});
+      }
+      if ($context->{'preserved_backup'}) {
+        $report->{'backup'} = $context->{'preserved_backup'};
+      }
+      push(@{$report->{'messages'}},
+        'GenoRing could not be restored to its previous state'
+        . ($context->{'skip_backup'} ? ' (no backup was made)' : '')
+        . '. Manual intervention is required.'
+        . ($report->{'backup'} ? " Pre-update backup: '" . $report->{'backup'} . "'." : '')
+      );
+      _CreateUpdateBlocker($report);
+    }
+    else {
+      $report->{'status'} = 'failed';
+      push(@{$report->{'messages'}}, 'Updates were not applied: GenoRing has been restored to its previous state.');
+      # Make sure the restored instance works.
+      if (!$context->{'end_failed'} && ('running' eq ($context->{'current_mode'} || ''))) {
+        eval {
+          WaitModulesReady(@{GetModules(1)});
+        };
+        if ($@) {
+          $report->{'status'} = 'critical';
+          push(@{$report->{'errors'}}, "GenoRing services are not ready after restoration:\n$@");
+        }
+      }
+    }
+  }
+  else {
+    my $global_status = 'unchanged';
+    foreach my $module (@to_update) {
+      my $module_report = _GetReportModule($report, $module);
+      my %statuses = map { $_ => 1 } @{$module_report->{'statuses'} || []};
+      if ($statuses{'partial'} || $statuses{'failed'}) {
+        $module_report->{'status'} = 'partial';
+      }
+      elsif (%statuses && !grep { $_ ne 'unchanged' } keys(%statuses)) {
+        $module_report->{'status'} = 'unchanged';
+      }
+      else {
+        # Hooks without status report are considered as successful updates.
+        $module_report->{'status'} = 'updated';
+      }
+      if ('partial' eq $module_report->{'status'}) {
+        $global_status = 'partial';
+      }
+      elsif (('updated' eq $module_report->{'status'}) && ('unchanged' eq $global_status)) {
+        $global_status = 'updated';
+      }
+    }
+    $report->{'status'} = $context->{'end_failed'} ? 'critical' : $global_status;
+  }
+}
+
+
+=pod
+
+=head2 _HasModuleHook
+
+B<Description>: Tells if a module provides the given hook as a local hook or as
+a container hook targeting an enabled service.
+
+B<ArgsCount>: 2-3
+
+=over 4
+
+=item $module: (string) (R)
+
+The module name.
+
+=item $hook_name: (string) (R)
+
+The hook name.
+
+=item $services: (hash ref) (O)
+
+Enabled services (see GetServices()). Loaded if not provided.
+
+=back
+
+B<Return>: (list)
+
+A boolean telling if a local hook is available and an array ref of the services
+targeted by the container hooks of the module. In scalar context, returns the
+number of available hooks.
+
+=cut
+
+sub _HasModuleHook {
+  my ($module, $hook_name, $services) = @_;
+  $services ||= GetServices();
+  my $hook_dir = File::Spec->catdir($Genoring::MODULES_DIR, $module, 'hooks');
+  my $has_local = (-e File::Spec->catfile($hook_dir, "$hook_name.pl")) ? 1 : 0;
+  my @hook_services;
+  if (opendir(my $dh, $hook_dir)) {
+    @hook_services = sort grep { exists($services->{$_}) }
+      map { m/^\Q$hook_name\E_(.+)\.sh$/ ? $1 : () } readdir($dh);
+    closedir($dh);
+  }
+  return wantarray ? ($has_local, \@hook_services) : ($has_local + scalar(@hook_services));
+}
+
+
+=pod
+
+=head2 _GetModulesToUpdate
+
+B<Description>: Runs the "update-check" hooks of the given modules and returns
+the modules that need to be updated. A module is considered up-to-date only if
+all its "update-check" hooks have been run without error and reported the
+"unchanged" status. Modules without "update-check" hooks are always updated.
+Container "update-check" hooks require GenoRing to be running: when it is not,
+modules with container check hooks are considered as needing an update.
+
+B<ArgsCount>: 3
+
+=over 4
+
+=item $report: (hash ref) (R)
+
+The update report to fill.
+
+=item $candidates: (array ref) (R)
+
+Names of the modules providing update hooks.
+
+=item $services: (hash ref) (R)
+
+Enabled services.
+
+=back
+
+B<Return>: (list of string)
+
+Names of the modules to update.
+
+=cut
+
+sub _GetModulesToUpdate {
+  my ($report, $candidates, $services) = @_;
+
+  my %expected_checks;
+  foreach my $module (@$candidates) {
+    my ($has_local, $hook_services) = _HasModuleHook($module, 'update-check', $services);
+    if ($has_local || @$hook_services) {
+      $expected_checks{$module} = {
+        'local' => $has_local,
+        'container' => scalar(@$hook_services),
+      };
+    }
+  }
+  if (!%expected_checks) {
+    return @$candidates;
+  }
+
+  my $state = eval { GetState(); } || '';
+  my $containers_up = ($state =~ m/^(?:running|backend|offline)$/);
+  my @checked_modules = sort keys(%expected_checks);
+  print "Checking for available updates (" . join(', ', @checked_modules) . ")...\n";
+  my ($local_errors, $container_errors) = ({}, {});
+  StartHookReports();
+  eval {
+    $local_errors = ApplyLocalHooks('update-check', \@checked_modules);
+    if ($containers_up) {
+      $container_errors = ApplyContainerHooks('update-check', \@checked_modules);
+    }
+  };
+  my $check_error = $@;
+  my $entries = StopHookReports();
+  _MergeHookReports($report, $entries, 'update-check');
+  if ($check_error) {
+    push(@{$report->{'messages'}}, "Update checks failed, updating anyway:\n$check_error");
+  }
+
+  my @to_update;
+  foreach my $module (@$candidates) {
+    my $expected = $expected_checks{$module};
+    if (!$expected || $check_error) {
+      push(@to_update, $module);
+      next;
+    }
+    my $module_report = _GetReportModule($report, $module);
+    my @check_statuses = @{$module_report->{'check_statuses'} || []};
+    my $expected_count = $expected->{'local'} + $expected->{'container'};
+    my $has_errors = (exists($local_errors->{$module})
+      || grep { m/^\Q$module\E\// } keys(%$container_errors));
+    if ($has_errors) {
+      push(@{$module_report->{'warnings'}}, 'Update check failed: updating anyway.');
+    }
+    if ($has_errors
+      || ($expected->{'container'} && !$containers_up)
+      || ($expected_count != scalar(@check_statuses))
+      || (grep { $_ ne 'unchanged' } @check_statuses)
+    ) {
+      push(@to_update, $module);
+    }
+  }
+  return @to_update;
+}
+
+
+=pod
+
+=head2 _GetReportModule
+
+B<Description>: Returns (and initializes if needed) the report section of a
+module.
+
+B<ArgsCount>: 2
+
+=over 4
+
+=item $report: (hash ref) (R)
+
+The update report.
+
+=item $module: (string) (R)
+
+The module name.
+
+=back
+
+B<Return>: (hash ref)
+
+The module report section.
+
+=cut
+
+sub _GetReportModule {
+  my ($report, $module) = @_;
+  $report->{'modules'}->{$module} ||= {
+    'status' => '',
+    'statuses' => [],
+    'check_statuses' => [],
+    'available' => [],
+    'updated' => [],
+    'info' => [],
+    'warnings' => [],
+    'errors' => [],
+  };
+  return $report->{'modules'}->{$module};
+}
+
+
+=pod
+
+=head2 _MergeHookReports
+
+B<Description>: Merges hook report entries into an update report.
+
+B<ArgsCount>: 3
+
+=over 4
+
+=item $report: (hash ref) (R)
+
+The update report.
+
+=item $entries: (array ref) (R)
+
+Hook report entries (see StopHookReports()).
+
+=item $phase: (string) (R)
+
+Either 'update-check' or 'update'.
+
+=back
+
+B<Return>: (nothing)
+
+=cut
+
+sub _MergeHookReports {
+  my ($report, $entries, $phase) = @_;
+  foreach my $entry (@{$entries || []}) {
+    my $module_report = _GetReportModule($report, $entry->{'module'});
+    my ($type, $message) = ($entry->{'type'}, $entry->{'message'});
+    my $prefix = ('update-check' eq $phase) ? '[check] ' : '';
+    if ('status' eq $type) {
+      push(
+        @{$module_report->{('update-check' eq $phase) ? 'check_statuses' : 'statuses'}},
+        lc($message)
+      );
+    }
+    elsif (('update-check' eq $phase) && ($type =~ m/^(?:available|updated|info)$/)) {
+      push(@{$module_report->{'available'}}, $message);
+    }
+    elsif ('updated' eq $type) {
+      push(@{$module_report->{'updated'}}, $message);
+    }
+    elsif ($type =~ m/^warn(?:ing)?$/) {
+      push(@{$module_report->{'warnings'}}, $prefix . $message);
+    }
+    elsif ($type =~ m/^err(?:or)?$/) {
+      push(@{$module_report->{'errors'}}, $prefix . $message);
+    }
+    else {
+      push(@{$module_report->{'info'}}, $prefix . $message);
+    }
+  }
+}
+
+
+=pod
+
+=head2 _CreateUpdateBlocker
+
+B<Description>: Creates the update blocker file that prevents further updates
+until an admin checks the instance.
+
+B<ArgsCount>: 1
+
+=over 4
+
+=item $report: (hash ref) (R)
+
+The update report.
+
+=back
+
+B<Return>: (nothing)
+
+=cut
+
+sub _CreateUpdateBlocker {
+  my ($report) = @_;
+  if (!-d $Genoring::REPORTS_DIR && !make_path($Genoring::REPORTS_DIR)) {
+    warn "WARNING: Failed to create reports directory '$Genoring::REPORTS_DIR'!\n";
+    return;
+  }
+  my $blocker_file = File::Spec->catfile($Genoring::REPORTS_DIR, $Genoring::UPDATE_BLOCKER_FILE);
+  if (open(my $bfh, '>:utf8', $blocker_file)) {
+    print {$bfh} 'Update failed on ' . localtime->strftime('%Y-%m-%d %H:%M:%S')
+      . " and GenoRing could not be restored.\n"
+      . ($report->{'backup'} ? "Pre-update backup: " . $report->{'backup'} . "\n" : '')
+      . "Remove this file once the instance has been repaired to re-enable updates.\n";
+    close($bfh);
+    push(@{$report->{'messages'}}, "Further updates are blocked until '$blocker_file' is removed.");
+  }
+  else {
+    warn "WARNING: Failed to create update blocker file '$blocker_file'!\n$!\n";
+  }
+}
+
+
+=pod
+
+=head2 FormatUpdateReport
+
+B<Description>: Returns a human-readable text version of an update report.
+
+B<ArgsCount>: 1
+
+=over 4
+
+=item $report: (hash ref) (R)
+
+The update report (see Update()).
+
+=back
+
+B<Return>: (string)
+
+The report text.
+
+=cut
+
+sub FormatUpdateReport {
+  my ($report) = @_;
+  my $text = "GenoRing update report\n======================\n"
+    . 'Instance: ' . ($report->{'project'} || '') . ($report->{'host'} ? ' (' . $report->{'host'} . ')' : '') . "\n"
+    . 'Started:  ' . ($report->{'started'} || '') . "\n"
+    . 'Ended:    ' . ($report->{'ended'} || '') . "\n"
+    . 'Requested modules: ' . (@{$report->{'requested'} || []} ? join(', ', @{$report->{'requested'}}) : 'all') . "\n"
+    . 'Status:   ' . uc($report->{'status'} || 'unknown') . "\n";
+  if ($report->{'backup'}) {
+    $text .= 'Pre-update backup: ' . $report->{'backup'} . "\n";
+  }
+  my %labels = (
+    'available' => 'Available updates',
+    'updated' => 'Updated',
+    'info' => 'Information',
+    'warnings' => 'Warnings',
+    'errors' => 'Errors',
+  );
+  foreach my $module (sort keys(%{$report->{'modules'} || {}})) {
+    my $module_report = $report->{'modules'}->{$module};
+    $text .= "\nModule '$module': " . ($module_report->{'status'} || 'n/a') . "\n";
+    foreach my $section ('updated', 'available', 'info', 'warnings', 'errors') {
+      # Available updates are only meaningful when updates were not applied.
+      next if (('available' eq $section) && @{$module_report->{'updated'} || []});
+      my @lines = @{$module_report->{$section} || []};
+      next if !@lines;
+      $text .= '  ' . $labels{$section} . ":\n";
+      foreach my $line (@lines) {
+        $line =~ s/\n/\n      /g;
+        $text .= "    - $line\n";
+      }
+    }
+  }
+  foreach my $section ('messages', 'errors') {
+    my @lines = grep { defined($_) && ($_ ne '') } @{$report->{$section} || []};
+    next if !@lines;
+    $text .= "\n" . ucfirst($section) . ":\n";
+    foreach my $line (@lines) {
+      chomp($line);
+      $line =~ s/\n/\n    /g;
+      $text .= "  - $line\n";
+    }
+  }
+  return $text;
+}
+
+
+=pod
+
+=head2 WriteUpdateReport
+
+B<Description>: Saves an update report text in the instance reports directory
+($Genoring::REPORTS_DIR) as "update_<YYYYMMDDTHHMMSS>_<status>.txt".
+
+B<ArgsCount>: 2
+
+=over 4
+
+=item $report: (hash ref) (R)
+
+The update report.
+
+=item $report_text: (string) (R)
+
+The report text (see FormatUpdateReport()).
+
+=back
+
+B<Return>: (string)
+
+The report file path or an empty string if it could not be written.
+
+=cut
+
+sub WriteUpdateReport {
+  my ($report, $report_text) = @_;
+  if (!-d $Genoring::REPORTS_DIR && !make_path($Genoring::REPORTS_DIR)) {
+    warn "WARNING: Failed to create reports directory '$Genoring::REPORTS_DIR'!\n";
+    return '';
+  }
+  RestrictPermissions($Genoring::REPORTS_DIR, $Genoring::PRIVATE_DIR_MODE);
+  my $report_file = File::Spec->catfile(
+    $Genoring::REPORTS_DIR,
+    localtime->strftime('update_%Y%m%dT%H%M%S_') . ($report->{'status'} || 'unknown') . '.txt'
+  );
+  if (open(my $rfh, '>:utf8', $report_file)) {
+    print {$rfh} $report_text;
+    close($rfh);
+    return $report_file;
+  }
+  warn "WARNING: Failed to write update report '$report_file'!\n$!\n";
+  return '';
+}
+
+
+=pod
+
+=head2 Notify
+
+B<Description>: Notifies the admin of an event (ie. an update status) according
+to the "notifications" section of the instance config file:
+
+  notifications:
+    # Event list (default: updated, partial, failed, critical, blocked).
+    # Use "all" to also be notified when nothing was updated ("unchanged").
+    events: [partial, failed, critical, blocked]
+    # E-mail address(es) to notify (comma-separated).
+    email: admin@example.org
+    # Optional sender address.
+    from: genoring@example.org
+    # Optional sendmail command to use. By default, the local sendmail is used
+    # if available, otherwise, the sendmail of the running "genoring" service.
+    sendmail: /usr/sbin/sendmail -t -i
+    # Optional command to run. It receives the message on its standard input
+    # and environment variables GENORING_NOTIFICATION_EVENT,
+    # GENORING_NOTIFICATION_SUBJECT and GENORING_REPORT_FILE.
+    command: /usr/local/bin/my_notifier.sh
+
+B<ArgsCount>: 3-4
+
+=over 4
+
+=item $event: (string) (R)
+
+The event name (ie. an update status).
+
+=item $subject: (string) (R)
+
+The notification subject.
+
+=item $message: (string) (R)
+
+The notification message.
+
+=item $report_file: (string) (O)
+
+Path to the corresponding report file.
+
+=back
+
+B<Return>: (integer)
+
+The number of notifications successfully sent.
+
+=cut
+
+sub Notify {
+  my ($event, $subject, $message, $report_file) = @_;
+  my $config = GetConfig()->{'notifications'};
+  return 0 if (!$config || ('HASH' ne ref($config)));
+
+  my $events = $config->{'events'} || $Genoring::NOTIFICATION_EVENTS;
+  if (!ref($events)) {
+    $events = [split(/[\s,]+/, $events)];
+  }
+  return 0 if !grep { ($_ eq $event) || ($_ eq 'all') } @$events;
+
+  my $sent = 0;
+  if ($config->{'command'}) {
+    local $ENV{'GENORING_NOTIFICATION_EVENT'} = $event;
+    local $ENV{'GENORING_NOTIFICATION_SUBJECT'} = $subject;
+    local $ENV{'GENORING_REPORT_FILE'} = $report_file ? File::Spec->rel2abs($report_file) : '';
+    if (open(my $nfh, '|-', $config->{'command'})) {
+      print {$nfh} $message;
+      close($nfh);
+      if ($?) {
+        warn "WARNING: Notification command failed (error " . ($? >> 8) . ")!\n";
+      }
+      else {
+        ++$sent;
+      }
+    }
+    else {
+      warn "WARNING: Failed to run notification command!\n$!\n";
+    }
+  }
+  if ($config->{'email'}) {
+    $sent += _SendMail($config->{'email'}, $subject, $message, $config) ? 1 : 0;
+  }
+  if ($sent) {
+    print "Notification sent ($event).\n";
+  }
+  return $sent;
+}
+
+
+=pod
+
+=head2 _SendMail
+
+B<Description>: Sends a plain text e-mail using a sendmail command: the
+configured one, the local sendmail if available or the sendmail of the
+"genoring" service container if it is running.
+
+B<ArgsCount>: 4
+
+=over 4
+
+=item $to: (string) (R)
+
+Recipient address(es), comma-separated.
+
+=item $subject: (string) (R)
+
+E-mail subject.
+
+=item $message: (string) (R)
+
+E-mail body.
+
+=item $config: (hash ref) (R)
+
+Notification config (see Notify()).
+
+=back
+
+B<Return>: (bool)
+
+TRUE if the e-mail was handed to sendmail successfully.
+
+=cut
+
+sub _SendMail {
+  my ($to, $subject, $message, $config) = @_;
+
+  # Prevent header injections.
+  foreach ($to, $subject) {
+    s/[\r\n]+/ /g;
+  }
+  my $from = $config->{'from'} || '';
+  $from =~ s/[\r\n]+/ /g;
+
+  my $sendmail = $config->{'sendmail'} || '';
+  if (!$sendmail) {
+    foreach my $path ('/usr/sbin/sendmail', '/usr/lib/sendmail') {
+      if (-x $path) {
+        $sendmail = "$path -t -i";
+        last;
+      }
+    }
+  }
+  if (!$sendmail) {
+    # Fallback to the CMS service mail system.
+    my $container = eval { GetContainerName('genoring'); } || '';
+    my (undef, $state) = $container ? IsContainerRunning($container) : ();
+    if ($state && ($state =~ m/running/)) {
+      $sendmail = "$Genoring::DOCKER_COMMAND exec -i $container /usr/sbin/sendmail -t -i";
+    }
+  }
+  if (!$sendmail) {
+    warn "WARNING: No sendmail command available to send notification e-mails. Set 'notifications.sendmail' in '$Genoring::CONFIG_FILE'.\n";
+    return 0;
+  }
+
+  my $mail = "To: $to\n"
+    . ($from ? "From: $from\n" : '')
+    . "Subject: $subject\n"
+    . "MIME-Version: 1.0\n"
+    . "Content-Type: text/plain; charset=UTF-8\n"
+    . "Content-Transfer-Encoding: 8bit\n"
+    . "\n"
+    . $message;
+  if (open(my $mfh, '|-', $g_exec_prefix . $sendmail)) {
+    binmode($mfh, ':utf8');
+    print {$mfh} $mail;
+    close($mfh);
+    if (!$?) {
+      return 1;
+    }
+    warn "WARNING: Failed to send notification e-mail (error " . ($? >> 8) . ").\n";
+  }
+  else {
+    warn "WARNING: Failed to run sendmail command '$sendmail'!\n$!\n";
+  }
+  return 0;
+}
+
+
+=pod
+
+=head2 StartHookReports
+
+B<Description>: Starts collecting hook reports (see ApplyLocalHooks()). Any
+previously collected report is discarded.
+
+B<ArgsCount>: 0
+
+B<Return>: (nothing)
+
+=cut
+
+sub StartHookReports {
+  $_g_hook_reports = [];
+}
+
+
+=pod
+
+=head2 StopHookReports
+
+B<Description>: Stops collecting hook reports and returns the collected
+entries.
+
+B<ArgsCount>: 0
+
+B<Return>: (array ref)
+
+Collected entries. Each entry is a hash with the keys 'module', 'hook',
+'service' (empty for local hooks), 'type' and 'message'.
+
+=cut
+
+sub StopHookReports {
+  my $entries = $_g_hook_reports || [];
+  $_g_hook_reports = undef;
+  return $entries;
+}
+
+
+=pod
+
+=head2 ParseHookReport
+
+B<Description>: Parses the content of a hook report file. Each line has the
+format "<type>: <message>" where type is one of "status", "updated",
+"available", "info", "warning" and "error" (other types are considered as
+"info"). Other lines are ignored.
+
+B<ArgsCount>: 1
+
+=over 4
+
+=item $content: (string) (R)
+
+The report file content.
+
+=back
+
+B<Return>: (list of hash ref)
+
+Report entries with the keys 'type' (lower case) and 'message'.
+
+=cut
+
+sub ParseHookReport {
+  my ($content) = @_;
+  my @entries;
+  foreach my $line (split(/\r?\n/, $content // '')) {
+    if ($line =~ m/^\s*([a-z][\w\-]*)\s*:\s*(.*?)\s*$/i) {
+      push(@entries, {'type' => lc($1), 'message' => $2});
+    }
+  }
+  return @entries;
+}
+
+
+=pod
+
+=head2 _CollectHookReport
+
+B<Description>: Adds a hook report content to the collected hook reports (if
+collection is active).
+
+B<ArgsCount>: 4
+
+=over 4
+
+=item $module: (string) (R)
+
+The module of the hook.
+
+=item $hook_name: (string) (R)
+
+The hook name.
+
+=item $service: (string) (R)
+
+The service name for container hooks or an empty string for local hooks.
+
+=item $content: (string) (R)
+
+The report file content.
+
+=back
+
+B<Return>: (nothing)
+
+=cut
+
+sub _CollectHookReport {
+  my ($module, $hook_name, $service, $content) = @_;
+  return if !$_g_hook_reports;
+  foreach my $entry (ParseHookReport($content)) {
+    push(
+      @$_g_hook_reports,
+      {
+        'module' => $module,
+        'hook' => $hook_name,
+        'service' => $service,
+        %$entry,
+      }
+    );
+  }
+}
+
+
+=pod
+
+=head2 AcquireInstanceLock
+
+B<Description>: Acquires the instance lock (see $Genoring::LOCK_FILE) to
+prevent concurrent GenoRing operations on the current instance. The lock is
+automatically released when the process ends. Nested GenoRing calls (ie. a hook
+script calling genoring.pl on the same instance) are allowed through the
+GENORING_LOCK environment variable.
+
+B<ArgsCount>: 0-1
+
+=over 4
+
+=item $description: (string) (O)
+
+Description of the operation holding the lock (ie. the command line).
+
+=back
+
+B<Return>: (list)
+
+TRUE if the lock was acquired and FALSE otherwise. In list context, the second
+value contains the description of the lock holder when the lock could not be
+acquired.
+
+=cut
+
+sub AcquireInstanceLock {
+  my ($description) = @_;
+  return 1 if $_g_lock_fh;
+
+  my $lock_path = File::Spec->rel2abs($Genoring::LOCK_FILE);
+  if ($ENV{'GENORING_LOCK'} && ($ENV{'GENORING_LOCK'} eq $lock_path)) {
+    # Lock held by a parent GenoRing process.
+    return 1;
+  }
+
+  my $lock_fh;
+  if (!open($lock_fh, '>>', $lock_path)) {
+    die "ERROR: Failed to open lock file '$lock_path'!\n$!\n";
+  }
+  if (!flock($lock_fh, LOCK_EX | LOCK_NB)) {
+    close($lock_fh);
+    my $holder = '';
+    if (open(my $hfh, '<', $lock_path)) {
+      local $/;
+      $holder = <$hfh> // '';
+      close($hfh);
+    }
+    return wantarray ? (0, $holder) : 0;
+  }
+  # Record lock holder.
+  truncate($lock_fh, 0);
+  my $previous_fh = select($lock_fh);
+  $| = 1;
+  select($previous_fh);
+  print {$lock_fh} "PID: $$\n"
+    . 'Command: ' . ($description || '') . "\n"
+    . 'Started: ' . localtime->strftime('%Y-%m-%d %H:%M:%S') . "\n";
+  $_g_lock_fh = $lock_fh;
+  $ENV{'GENORING_LOCK'} = $lock_path;
+  return 1;
+}
+
+
+=pod
+
+=head2 ReleaseInstanceLock
+
+B<Description>: Releases the instance lock if it is held by the current
+process.
+
+B<ArgsCount>: 0
+
+B<Return>: (nothing)
+
+=cut
+
+sub ReleaseInstanceLock {
+  return if !$_g_lock_fh;
+  truncate($_g_lock_fh, 0);
+  flock($_g_lock_fh, LOCK_UN);
+  close($_g_lock_fh);
+  $_g_lock_fh = undef;
+  delete($ENV{'GENORING_LOCK'});
 }
 
 
@@ -7863,6 +9039,8 @@ List of supported local hooks:
 - disable: perform actions on file system to disable the module.
 - uninstall: cleanup local file system and remove data files and directories
   generated by the module.
+- update-check: tells if the module has updates available (see "Hook reports"
+  below). Called while GenoRing is running, before stopping it for updates.
 - update: update local file system for the given module.
 - upgrade: upgrade local file system for the given module. First argument is
   current version and second argument is the new version to upgrade to.
@@ -7876,6 +9054,21 @@ List of supported local hooks:
 - stop: called just after GenoRing dockers are stopped.
 - state: output the state of a module (ie. "created", "running", "restarting",
   "paused", "dead", "exited").
+
+Hook reports: when reports are collected (see StartHookReports(), ie. during
+updates), the environment variable GENORING_REPORT_FILE contains the path of a
+file where the hook can append feedback lines with the format
+"<type>: <message>". Supported types:
+- status: the hook result. For "update-check" hooks: "available" (updates are
+  available) or "unchanged" (nothing to update). For "update" hooks:
+  "updated" (all updates applied), "unchanged" (nothing to update), "partial"
+  (some updates could not be applied but the system works) or "failed".
+- available: an available update (ie. "drupal/core 11.1.0 => 11.1.2").
+- updated: an applied update.
+- info, warning, error: messages to include in the report.
+The same mechanism is available for container hooks (see
+ApplyContainerHooks()). A hook that fails must still exit with a non-zero code:
+report lines are only used for feedback.
 
 B<ArgsCount>: 1-3
 
@@ -7966,6 +9159,15 @@ sub ApplyLocalHooks {
         }
       }
 
+      # Report file used by the hook to give a structured feedback.
+      my $report_file;
+      if ($_g_hook_reports) {
+        my $report_fh;
+        ($report_fh, $report_file) = tempfile('genoring_report_XXXXXX', 'TMPDIR' => 1, 'UNLINK' => 1);
+        close($report_fh);
+        $module_env{'GENORING_REPORT_FILE'} = $report_file;
+      }
+
       my $output = '';
       eval {
         # Temporarily add module environment variables to the current ones
@@ -7981,9 +9183,18 @@ sub ApplyLocalHooks {
           $g_debug || $g_flags->{'verbose'}
         );
       };
-      if ($@) {
-        $errors->{$module} = $@;
-        print "  Failed.\n$@\n";
+      my $hook_error = $@;
+      if ($report_file) {
+        if (open(my $report_fh, '<:utf8', $report_file)) {
+          local $/;
+          _CollectHookReport($module, $hook_name, '', <$report_fh>);
+          close($report_fh);
+        }
+        unlink($report_file);
+      }
+      if ($hook_error) {
+        $errors->{$module} = $hook_error;
+        print "  Failed.\n$hook_error\n";
       }
       else {
         print "  OK.\n";
@@ -8042,6 +9253,8 @@ List of supported container hooks:
 - offline: called when GenoRing is set offline.
 - online: called when GenoRing is set online.
 - backend: called when GenoRing is set in backend mode.
+- update-check: tells if updates are available for the module in the service
+  (see hook reports in ApplyLocalHooks()). Called while GenoRing is running.
 - update: called for a module on services when one of them is updated.
 - upgrade: upgrade module data in its services. First argument is current
   version and second argument is the new version to upgrade to.
@@ -8051,6 +9264,11 @@ List of supported container hooks:
   The backup name is passed as the first argument.
 - clearcache: clear caches in module services when requested with
   "genoring.pl clearcache".
+
+Hook reports: when reports are collected, the environment variable
+GENORING_REPORT_FILE contains the path of a file (in the container, writable by
+any user) where the hook can append feedback lines. See ApplyLocalHooks() for
+the format.
 
 B<ArgsCount>: 1-5
 
@@ -8211,12 +9429,31 @@ APPLYCONTAINERHOOKS_HOOKS:
           if ($ENV{'GENORING_REVERSE_PROXY_ADDRESSES'}) {
             $env_data .= '-e ' . _ShellQuote('GENORING_REVERSE_PROXY_ADDRESSES=' . $ENV{'GENORING_REVERSE_PROXY_ADDRESSES'}) . ' ';
           }
+          # Report file used by the hook to give a structured feedback. It must
+          # be writable by non-root users as hooks may switch user.
+          my ($report_file, $prepare_report) = ('', '');
+          if ($_g_hook_reports) {
+            $report_file = "/tmp/genoring-report-$module-$hook_name-$service.txt";
+            $env_data .= '-e ' . _ShellQuote("GENORING_REPORT_FILE=$report_file") . ' ';
+            $prepare_report = "rm -f $report_file && touch $report_file && chmod 666 $report_file && ";
+          }
           my $output = Run(
-            "$Genoring::DOCKER_COMMAND exec " . $env_data . "-u 0 $service_name sh -c \"chmod uog+x /genoring/modules/$module/hooks/$hook && /genoring/modules/$module/hooks/$hook $args\"",
+            "$Genoring::DOCKER_COMMAND exec " . $env_data . "-u 0 $service_name sh -c \"${prepare_report}chmod uog+x /genoring/modules/$module/hooks/$hook && /genoring/modules/$module/hooks/$hook $args\"",
             "Failed to run hook of $module in $service_name (hook $hook)",
             0,
             $g_debug || $g_flags->{'verbose'}
           );
+          my $hook_status = $?;
+          if ($report_file) {
+            my $report = Run(
+              "$Genoring::DOCKER_COMMAND exec -u 0 $service_name sh -c \"cat $report_file 2>/dev/null; rm -f $report_file\"",
+              "Failed to read hook report in $service_name (hook $hook)",
+              0,
+              0
+            );
+            _CollectHookReport($module, $hook_name, $service, $report);
+          }
+          $? = $hook_status;
           if ($?) {
             print "  Failed.\n$output\n";
             $errors->{"$module/$hook"} = $output;
@@ -10598,6 +11835,8 @@ sub SecureInstanceFiles {
   }
   push(@unrestricted, $Genoring::SYSBACKUPS_DIR)
     if !RestrictPermissions($Genoring::SYSBACKUPS_DIR, $Genoring::PRIVATE_DIR_MODE);
+  push(@unrestricted, $Genoring::REPORTS_DIR)
+    if !RestrictPermissions($Genoring::REPORTS_DIR, $Genoring::PRIVATE_DIR_MODE);
   push(@unrestricted, $Genoring::DOCKER_COMPOSE_FILE)
     if !RestrictPermissions($Genoring::DOCKER_COMPOSE_FILE, $Genoring::PRIVATE_FILE_MODE);
 

@@ -6,4 +6,6 @@
 /agreed.txt
 /dependencies
 /tests/temptests
+/reports
+/.genoring.lock
 !.gitignore

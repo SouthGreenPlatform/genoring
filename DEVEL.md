@@ -53,6 +53,18 @@ be write-protected.
   its access rights can be adjusted right after cloning, as backups may contain
   sensitive data (ie. database dumps and settings).
 
+- `reports` (W):
+  Contains operation reports (ie. `update_<date>_<status>.txt` update reports)
+  and, when an update failed and GenoRing could not be restored, the
+  `update-blocked.txt` file that blocks further updates until it is removed.
+  Its access is restricted to its owner like `sysbackups`.
+
+- `.genoring.lock` (W):
+  Instance lock file used to prevent concurrent GenoRing operations on a same
+  instance (ie. a cron update while an admin enables a module). The lock is
+  held (flock) by the running genoring.pl process and released when it ends.
+  The file contains the description of the current lock holder.
+
 - `modules` (R or W):
   Contains available GenoRing modules as well as a module template.
   Each module has its own directory. If a module has a "src" directory, the
@@ -274,10 +286,21 @@ directory. A GenoRing module is a directory with the following structure:
   - "uninstall.pl" will be called on the local system when the module is
     disabled and uninstalled. The module will be disabled first and "disable.pl"
     will be called by the system before "uninstall.pl".
+  - "update-check.pl" will be called on the local system, while GenoRing is
+    running, to tell if updates are available (see "Hook reports" below).
+  - "update-check_<service_name>.sh" will be called on the corresponding
+    running container to tell if updates are available (see "Hook reports"
+    below). If all the "update-check" hooks of a module report the
+    "unchanged" status, the module is not updated and, if no module needs to
+    be updated, GenoRing is not stopped. Modules without "update-check" hooks
+    are always updated.
   - "update.pl" will be called on the local system when what is managed by the
     module (tools, data, etc.) needs to/should be updated.
   - "update_<service_name>.sh" will be called on the corresponding container
     to perform updates on things managed by the module (tools, data, etc.).
+    The hook must exit with a non-zero code on failure: GenoRing then restores
+    its pre-update backup. It may report a "partial" status when some updates
+    could not be applied but the module still works.
   - "upgrade.pl" will be called on the local system when the *GenoRing* module
     is updated to a newer version. The first parameter is the previous version
     of the module that needs to be upgraded to the currently installed newer
@@ -292,6 +315,22 @@ directory. A GenoRing module is a directory with the following structure:
   Note: Hook scripts may be called more than one time after a site installation.
   It is up to the script to not perform several times a same operation if it has
   already been done.
+  Hook reports: during updates ("update-check" and "update" hooks), the
+  `GENORING_REPORT_FILE` environment variable contains the path of a file (on
+  the local system for local hooks, in the container for container hooks)
+  where hooks can append feedback lines using the format `<type>: <message>`.
+  Supported types are:
+  - `status`: the hook result. "update-check" hooks: `available` or
+    `unchanged`. "update" hooks: `updated`, `unchanged`, `partial` (some
+    updates could not be applied but the module works) or `failed`.
+  - `available`: an available update (ie. `drupal/core (11.1.0 => 11.1.2)`).
+  - `updated`: an applied update.
+  - `info`, `warning`, `error`: messages to include in the update report.
+  Reports are included in the update report (`reports/` directory) and in
+  admin notifications. Example in a container hook:
+  ```
+  [ -n "$GENORING_REPORT_FILE" ] && printf 'updated: %s\n' "mytool 1.2 => 1.3" >>"$GENORING_REPORT_FILE"
+  ```
 - "src": if the module uses custom containers, their sources will be provided
   there in sub-directories corresponding to service names (i.e. YAML file names
   without the ".yml" extensions). Service names should always be prefixed with
@@ -475,8 +514,17 @@ The commands supported by the main "genoring" container script "genoring" are:
    core replacement to handle and replace some specific commands such as
    "drush" commands or "composer" commands.
 
+* check_updates: checks if CMS or extensions updates are available. When the
+  `GENORING_REPORT_FILE` environment variable is set, available updates and
+  the status (`available` or `unchanged`) are reported in that file (see hook
+  reports).
+
 * update: performs the CMS and extensions updates. Handles site backup and
-  restore in case of update failure.
+  rollback in case of update failure. If the CMS and extensions update fails,
+  only the CMS is updated (`partial` status). When the `GENORING_REPORT_FILE`
+  environment variable is set, applied updates, warnings, errors and the
+  status (`unchanged`, `updated`, `partial` or `failed`) are reported in that
+  file. Exits with a non-zero code on failure.
 
 * offline: sets the site offline and displays a maintenance message.
 

@@ -152,9 +152,20 @@ B<$CONFIG_FILE>: (string)
 
 Name of the config file.
 
+B<$LOCK_FILE>: (string)
+
+Name of the instance lock file (relative to the instance directory). It is used
+to prevent concurrent GenoRing operations (ie. an automatic update launched by a
+cron job while an admin is enabling a module) on a same instance.
+
 B<$MODULE_NAME_REGEX>: (string)
 
 Regular expression used to match valid module names.
+
+B<$NOTIFICATION_EVENTS>: (array ref)
+
+Default list of update report statuses that trigger an admin notification when
+notifications are enabled in the instance config (see Notify()).
 
 B<$NULL>: (string)
 
@@ -189,6 +200,11 @@ B<$PROFILE_CONSTRAINT_REGEX>: (string)
 Regular expression used to match Docker execution profiles supported by
 GenoRing.
 
+B<$REPORTS_DIR>: (string)
+
+Name of the directory (relative to the instance directory) containing operation
+reports (ie. update reports).
+
 B<$SERVICE_CONSTRAINT_REGEX>: (string)
 
 Regular expression used to match service constraints in module config files.
@@ -207,6 +223,13 @@ Name of the directory (relative to the instance directory) containing GenoRing
 framework backups (performed by "genoring.pl backup"). It is not a Docker
 volume and it is not shared with containers: containers internal backups are
 stored in the "backups" Docker volume ("volumes/backups").
+
+B<$UPDATE_BLOCKER_FILE>: (string)
+
+Name of the file (in $REPORTS_DIR) created when an update failed and the
+instance could not be restored. While it exists, updates are refused (unless
+forced) so that automatic updates do not worsen the situation. It must be
+removed by an admin once the instance has been repaired.
 
 B<$VOLUMES_DIR>: (string)
 
@@ -243,7 +266,9 @@ our $GENORING_TAGS_URL = 'https://api.github.com/repos/SouthGreenPlatform/genori
 our $GENORING_VERSION = '1.0-alpha9';
 our $IS_MOD_PERL = exists($ENV{'MOD_PERL'});
 our $CONFIG_FILE = 'config.yml';
+our $LOCK_FILE = '.genoring.lock';
 our $MODULE_NAME_REGEX = '[a-z][a-z0-9_]*';
+our $NOTIFICATION_EVENTS = ['updated', 'partial', 'failed', 'critical', 'blocked'];
 our $NULL = '/dev/null';
 # See https://perldoc.perl.org/perlport
 our %OS = (
@@ -293,10 +318,12 @@ our $OVERRIDE_LABEL_PREFIX = 'org.genoring.override';
 our $PRIVATE_DIR_MODE = 0700;
 our $PRIVATE_FILE_MODE = 0600;
 our $PROFILE_CONSTRAINT_REGEX = '(?:((?:dev|staging|prod|backend|offline)(?:\s*,\s*(?:dev|staging|prod|backend|offline))*):)?';
+our $REPORTS_DIR = 'reports';
 our $SERVICE_CONSTRAINT_REGEX = '(?:([a-z0-9\-\_]+)\s)?';
 our $SERVICE_NAME_REGEX = '[a-z][a-z0-9\-]*';
 our $STATE_MAX_TRIES = 300;
 our $SYSBACKUPS_DIR = 'sysbackups';
+our $UPDATE_BLOCKER_FILE = 'update-blocked.txt';
 our $VOLUMES_DIR = $ENV{'GENORING_VOLUMES_DIR'} || File::Spec->catfile(cwd(), 'volumes');
 our $VOLUME_NAME_REGEX = '[a-z][a-z0-9\-]*';
 # Constants that depends on others.

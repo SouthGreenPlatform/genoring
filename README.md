@@ -271,6 +271,56 @@ Just update the Gigwa module:
   # perl genoring.pl update gigwa
 ```
 
+Updates only concern what is managed by modules (ie. Drupal core and
+extensions for the "genoring" core module), not the GenoRing framework itself
+(see "upgrade"). The update process is safe to run unattended:
+- modules are first asked if updates are available: if nothing needs to be
+  updated, GenoRing is not stopped (use `-f` to force updates);
+- GenoRing is backed up, updated and its services are verified. On failure,
+  GenoRing is restored from the backup;
+- for Drupal, the update of Drupal core and extensions is tried first. If it
+  fails, Drupal is rolled back and only Drupal core is updated ("partial"
+  update). If it fails again, Drupal is rolled back and the update fails;
+- if GenoRing could not be restored, the backup is kept, further updates are
+  blocked until the `reports/update-blocked.txt` file is removed, and the
+  admin should fix the instance;
+- concurrent GenoRing operations on a same instance are prevented by a lock
+  file (`.genoring.lock`);
+- a report is saved in the `reports` directory.
+
+Exit codes: 0 (updated, partially updated or nothing to update), 1 (update
+failed and GenoRing restored), 2 (GenoRing could not be restored or updates are
+blocked), 75 (another GenoRing operation is running).
+
+Automatic updates with a cron job (ie. every day at 3:30, as a user allowed to
+manage Docker containers):
+```
+30 3 * * * cd /path/to/genoring && perl genoring.pl update -yes >>reports/cron.log 2>&1
+```
+Only update selected modules:
+```
+30 3 * * * cd /path/to/genoring && perl genoring.pl update genoring gigwa -yes >>reports/cron.log 2>&1
+```
+
+Admin notifications are configured in the instance `config.yml` file:
+```
+notifications:
+  # Statuses that trigger a notification (default: updated, partial, failed,
+  # critical, blocked). Use "all" to also be notified when nothing changed.
+  events: [updated, partial, failed, critical, blocked]
+  # E-mail address(es) (comma-separated). The local "sendmail" is used if
+  # available, otherwise the one of the running "genoring" service container.
+  email: admin@example.org
+  # Optional sender address and sendmail command.
+  from: genoring@example.org
+  sendmail: /usr/sbin/sendmail -t -i
+  # Optional command receiving the report on its standard input with the
+  # environment variables GENORING_NOTIFICATION_EVENT,
+  # GENORING_NOTIFICATION_SUBJECT and GENORING_REPORT_FILE (ie. to post to a
+  # chat service).
+  command: /usr/local/bin/my_notifier.sh
+```
+
 If you run into problems, the GenoRing system appears to be crashed, can't be
 restarted and you don't have backups, you may need to completly reinitialize the
 GenoRing platform.

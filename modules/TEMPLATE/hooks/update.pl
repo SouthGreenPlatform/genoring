@@ -14,7 +14,10 @@ use Genoring;
 ++$|; #no buffering
 
 # This script might adjust the local file system before container updates are
-# run.
+# run. On failure, the script must exit with a non-zero code: GenoRing will then
+# restore its pre-update backup.
+# Feedback can be given in the file which path is given by the
+# GENORING_REPORT_FILE environment variable (see update_SERVICE.sh).
 
 # Returns 1 when called by "require".
 1;
