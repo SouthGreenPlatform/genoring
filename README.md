@@ -276,6 +276,10 @@ extensions for the "genoring" core module), not the GenoRing framework itself
 (see "upgrade"). The update process is safe to run unattended:
 - modules are first asked if updates are available: if nothing needs to be
   updated, GenoRing is not stopped (use `-f` to force updates);
+- if updates are available but can not be applied (ie. Drupal dependency
+  conflicts that Composer can not resolve), the module is not updated, nothing
+  is stopped or backed up, and the update is reported as failed so the admin
+  is notified;
 - GenoRing is backed up, updated and its services are verified. On failure,
   GenoRing is restored from the backup;
 - for Drupal, the update of Drupal core and extensions is tried first. If it

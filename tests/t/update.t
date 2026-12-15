@@ -11,7 +11,9 @@ update.t - Tests GenoRing unattended update system.
 Verifies that:
 - hook report files are parsed;
 - the instance lock prevents concurrent operations and allows nested calls;
-- updates are skipped when "update-check" hooks report no update;
+- updates are skipped when "update-check" hooks report no update, and modules
+  reporting updates that can not be applied ("unresolvable") are skipped and
+  notified without stopping GenoRing;
 - update statuses are computed from hook reports ("updated", "partial");
 - a failed update is reported as "failed" when the backup has been restored and
   as "critical" when it could not be restored, which blocks further updates;
@@ -32,7 +34,7 @@ use File::Temp qw(tempdir);
 use FindBin;
 use lib "$FindBin::Bin/../../perllib";
 use Genoring;
-use Test::More tests => 29;
+use Test::More tests => 41;
 
 sub write_file {
   my ($path, $content) = @_;
@@ -207,6 +209,41 @@ local $SIG{__WARN__} = sub {};
   local $Genoring::g_flags = {};
   my $report = Update('cms');
   is($report->{'status'}, 'partial', 'Partial updates are reported');
+}
+
+# Partially applicable updates are performed.
+{
+  @calls = ();
+  $mock{'check_report'} = "warning: Only Drupal core can be updated.\navailable: drupal/core (11.1.0 => 11.1.2)\nstatus: partial\n";
+  $mock{'update_reports'} = {'cms' => "updated: drupal/core (11.1.0 => 11.1.2)\nstatus: partial\n"};
+  local $Genoring::g_flags = {};
+  my $report = Update('cms');
+  ok((grep { 'container_operations:cms' eq $_ } @calls), 'Partially applicable updates are performed');
+  is($report->{'status'}, 'partial', 'Partially applicable updates are reported as partial');
+}
+
+# Updates that can not be applied.
+{
+  @calls = ();
+  $mock{'check_report'} = "error: Problem 1\nstatus: unresolvable\n";
+  $mock{'update_reports'} = {'cms' => "status: updated\n"};
+  local $Genoring::g_flags = {};
+  my $report = Update('cms');
+  is($report->{'status'}, 'failed', 'Updates that can not be applied are reported as failed');
+  is($report->{'modules'}->{'cms'}->{'status'}, 'skipped', 'Module with updates that can not be applied is skipped');
+  ok(!(grep { 'prepare' eq $_ } @calls), 'GenoRing is not stopped nor backed up for updates that can not be applied');
+  ok(!(grep { m/^container_operations/ } @calls), 'Updates that can not be applied are not run');
+  like(read_file($report->{'file'}), qr/\[check\] Problem 1/, 'Report file lists the reasons why updates can not be applied');
+  like(read_file($notification_file), qr/Status:\s+FAILED/, 'Admin is notified of updates that can not be applied');
+  ok(!-e File::Spec->catfile($Genoring::REPORTS_DIR, $Genoring::UPDATE_BLOCKER_FILE), 'Updates are not blocked by updates that can not be applied');
+
+  # Other modules are still updated.
+  @calls = ();
+  $mock{'update_reports'} = {'tool' => "status: updated\n"};
+  $report = Update('cms', 'tool');
+  ok((grep { 'container_operations:tool' eq $_ } @calls), 'Other modules are updated');
+  is($report->{'modules'}->{'cms'}->{'status'}, 'skipped', 'Module with updates that can not be applied is still skipped');
+  is($report->{'status'}, 'partial', 'Updates are partial when a module is skipped');
 }
 
 # Forced update.

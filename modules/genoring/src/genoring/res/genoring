@@ -425,9 +425,17 @@ composer_update()
   fi
 }
 
+# Composer exit code when dependencies can not be resolved.
+composer_unresolvable_code=2
+
+# File keeping the Composer output of the last failed pending_updates call.
+pending_error_file="/tmp/genoring_pending_updates_error.log"
+
 # Outputs the package operations a Composer update of the given scope would
 # perform (one per line, ie. "Upgrading drupal/core (11.1.0 => 11.1.2)").
-# Returns a non-zero code if Composer can not resolve the update.
+# Returns the Composer exit code if Composer can not resolve the update
+# ($composer_unresolvable_code when dependencies can not be resolved). The
+# Composer output is then kept in $pending_error_file.
 pending_updates()
 {
   pending_output=$(composer_update "$1" --dry-run 2>&1)
@@ -435,6 +443,7 @@ pending_updates()
   printf '%s\n' "$pending_output" >>"$setup_log"
   if [ $pending_status -ne 0 ]; then
     printf '%s\n' "$pending_output" >&2
+    printf '%s\n' "$pending_output" >"$pending_error_file" 2>/dev/null
     return $pending_status
   fi
   printf '%s\n' "$pending_output" \
@@ -506,25 +515,76 @@ apply_update()
   return 1
 }
 
-# Checks for available Drupal core and extensions updates.
+# Reports the Composer dependency resolution problems ("Problem" sections) of
+# the last failed pending_updates call with the given report type. Usage:
+# report_composer_problems <type>
+report_composer_problems()
+{
+  [ -f "$pending_error_file" ] || return 0
+  composer_problems=$(sed -n '/^ *Problem [0-9]/,/^ *$/p' "$pending_error_file" \
+    | sed 's/^ *//' \
+    | grep -v '^$' \
+    | head -n 30)
+  if [ -z "$composer_problems" ]; then
+    composer_problems=$(grep -v '^ *$' "$pending_error_file" | tail -n 10)
+  fi
+  report_lines "$1" "$composer_problems"
+}
+
+# Checks for available Drupal core and extensions updates. The reported status
+# is "unchanged" (nothing to update), "available" (all updates can be applied),
+# "partial" (only Drupal core can be updated as Composer can not resolve
+# extensions dependencies) or "unresolvable" (Composer can not resolve the
+# dependencies of any update: the update must not be performed and requires a
+# manual intervention). Returns a non-zero code if updates could not be checked
+# (ie. network or Composer errors).
 check_updates()
 {
   log "Checking for Drupal updates..."
-  if ! check_pending=$(pending_updates all); then
-    report warning "Composer can not resolve a full update (Drupal core and extensions)."
-    if ! check_pending=$(pending_updates core); then
-      report error "Composer can not resolve a Drupal core update."
-      log_error "ERROR: Unable to check for Drupal updates!"
-      return 1
+  rm -f "$pending_error_file"
+  check_status="available"
+  check_pending=$(pending_updates all)
+  check_code=$?
+  if [ $check_code -eq $composer_unresolvable_code ]; then
+    log "  Composer can not resolve a full update, checking Drupal core only..."
+    report warning "Composer can not resolve a full update (Drupal core and extensions):"
+    report_composer_problems warning
+    rm -f "$pending_error_file"
+    check_pending=$(pending_updates core)
+    check_code=$?
+    if [ $check_code -eq $composer_unresolvable_code ]; then
+      report error "Composer can not resolve a Drupal core update:"
+      report_composer_problems error
+      check_status="unresolvable"
+    elif [ $check_code -eq 0 ]; then
+      if [ -z "$check_pending" ]; then
+        report error "Drupal core is up-to-date but Composer can not resolve Drupal extensions dependencies."
+        check_status="unresolvable"
+      else
+        report warning "Only Drupal core can be updated."
+        check_status="partial"
+      fi
     fi
   fi
+  rm -f "$pending_error_file"
+
+  if [ "$check_status" = "unresolvable" ]; then
+    log_error "WARNING: Drupal updates can not be applied (Composer can not resolve dependencies): manual intervention required!"
+    report status unresolvable
+    return 0
+  elif [ $check_code -ne 0 ]; then
+    report error "Composer failed to check for updates (error $check_code)."
+    log_error "ERROR: Unable to check for Drupal updates!"
+    return 1
+  fi
+
   if [ -z "$check_pending" ]; then
     log "...OK (Drupal is up-to-date)."
     report status unchanged
   else
     log "Available updates:" "$check_pending"
     report_lines available "$check_pending"
-    report status available
+    report status "$check_status"
   fi
   return 0
 }
@@ -540,17 +600,23 @@ update_cms()
   log "Updating Drupal..."
   # @todo Maybe check free disk space as well?
   update_scope="all"
+  rm -f "$pending_error_file"
   if ! update_pending=$(pending_updates all); then
     log "  Composer can not resolve a full update, trying Drupal core only..."
     report warning "Composer can not resolve a full update (Drupal core and extensions): only Drupal core will be updated."
+    report_composer_problems warning
+    rm -f "$pending_error_file"
     update_scope="core"
     if ! update_pending=$(pending_updates core); then
       log_error "ERROR: Composer can not resolve a Drupal core update!"
       report error "Composer can not resolve a Drupal core update."
+      report_composer_problems error
+      rm -f "$pending_error_file"
       report status failed
       return 1
     fi
   fi
+  rm -f "$pending_error_file"
   if [ -z "$update_pending" ]; then
     log "...OK (Drupal is up-to-date)."
     if [ "$update_scope" = "core" ]; then

@@ -292,8 +292,11 @@ directory. A GenoRing module is a directory with the following structure:
     running container to tell if updates are available (see "Hook reports"
     below). If all the "update-check" hooks of a module report the
     "unchanged" status, the module is not updated and, if no module needs to
-    be updated, GenoRing is not stopped. Modules without "update-check" hooks
-    are always updated.
+    be updated, GenoRing is not stopped. If an "update-check" hook reports the
+    "unresolvable" status (updates are available but can not be applied), the
+    module is not updated either (status "skipped") and the update is reported
+    as failed (or partial if other modules were updated) so the admin is
+    notified. Modules without "update-check" hooks are always updated.
   - "update.pl" will be called on the local system when what is managed by the
     module (tools, data, etc.) needs to/should be updated.
   - "update_<service_name>.sh" will be called on the corresponding container
@@ -320,8 +323,10 @@ directory. A GenoRing module is a directory with the following structure:
   the local system for local hooks, in the container for container hooks)
   where hooks can append feedback lines using the format `<type>: <message>`.
   Supported types are:
-  - `status`: the hook result. "update-check" hooks: `available` or
-    `unchanged`. "update" hooks: `updated`, `unchanged`, `partial` (some
+  - `status`: the hook result. "update-check" hooks: `available`,
+    `unchanged`, `partial` (only some updates can be applied) or
+    `unresolvable` (updates can not be applied, ie. dependency conflicts).
+    "update" hooks: `updated`, `unchanged`, `partial` (some
     updates could not be applied but the module works) or `failed`.
   - `available`: an available update (ie. `drupal/core (11.1.0 => 11.1.2)`).
   - `updated`: an applied update.

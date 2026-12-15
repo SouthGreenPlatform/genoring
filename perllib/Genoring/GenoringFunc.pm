@@ -5097,7 +5097,10 @@ Only modules providing "update" hooks are considered.
 
 Modules providing "update-check" hooks are asked if updates are available.
 Modules reporting no available update are skipped (unless the "-f" flag is
-used). If no module needs an update, GenoRing is not stopped.
+used). Modules reporting updates that can not be applied ("unresolvable") are
+not updated either but the update is reported as failed (or partial if other
+modules were updated) so the admin is notified. If no module needs an update,
+GenoRing is not stopped.
 
 =item 4.
 
@@ -5253,10 +5256,25 @@ sub _RunUpdate {
 
   # Check for available updates.
   my @to_update = @candidates;
+  my @skipped;
   if (!$g_flags->{'f'}) {
     @to_update = _GetModulesToUpdate($report, \@candidates, $services);
+    @skipped = grep { 'skipped' eq _GetReportModule($report, $_)->{'status'} } @candidates;
+    if (@skipped) {
+      push(@{$report->{'messages'}},
+        'Updates are available but can not be applied for module(s) '
+        . join(', ', @skipped)
+        . ': manual intervention required (see module errors).'
+      );
+    }
     if (!@to_update) {
-      push(@{$report->{'messages'}}, 'Everything is up-to-date.');
+      if (@skipped) {
+        # Nothing has been changed but the admin must be notified.
+        $report->{'status'} = 'failed';
+      }
+      else {
+        push(@{$report->{'messages'}}, 'Everything is up-to-date.');
+      }
       return;
     }
   }
@@ -5352,6 +5370,10 @@ sub _RunUpdate {
         $global_status = 'updated';
       }
     }
+    # Skipped modules (updates that can not be applied) must be notified.
+    if (@skipped) {
+      $global_status = ('unchanged' eq $global_status) ? 'failed' : 'partial';
+    }
     $report->{'status'} = $context->{'end_failed'} ? 'critical' : $global_status;
   }
 }
@@ -5413,6 +5435,9 @@ B<Description>: Runs the "update-check" hooks of the given modules and returns
 the modules that need to be updated. A module is considered up-to-date only if
 all its "update-check" hooks have been run without error and reported the
 "unchanged" status. Modules without "update-check" hooks are always updated.
+Modules for which an "update-check" hook reported the "unresolvable" status
+(updates are available but can not be applied) are not updated: their report
+status is set to 'skipped'.
 Container "update-check" hooks require GenoRing to be running: when it is not,
 modules with container check hooks are considered as needing an update.
 
@@ -5488,6 +5513,14 @@ sub _GetModulesToUpdate {
     my $expected_count = $expected->{'local'} + $expected->{'container'};
     my $has_errors = (exists($local_errors->{$module})
       || grep { m/^\Q$module\E\// } keys(%$container_errors));
+    if (grep { 'unresolvable' eq $_ } @check_statuses) {
+      # Updates are available but can not be applied: do not try to update
+      # (which would stop and back up GenoRing for nothing) and let the admin
+      # know.
+      $module_report->{'status'} = 'skipped';
+      push(@{$module_report->{'errors'}}, 'Updates are available but can not be applied: manual intervention required.');
+      next;
+    }
     if ($has_errors) {
       push(@{$module_report->{'warnings'}}, 'Update check failed: updating anyway.');
     }
@@ -9105,7 +9138,10 @@ updates), the environment variable GENORING_REPORT_FILE contains the path of a
 file where the hook can append feedback lines with the format
 "<type>: <message>". Supported types:
 - status: the hook result. For "update-check" hooks: "available" (updates are
-  available) or "unchanged" (nothing to update). For "update" hooks:
+  available), "unchanged" (nothing to update), "partial" (only some updates
+  can be applied) or "unresolvable" (updates are available but can not be
+  applied, ie. dependency conflicts: the module is not updated and the admin is
+  notified). For "update" hooks:
   "updated" (all updates applied), "unchanged" (nothing to update), "partial"
   (some updates could not be applied but the system works) or "failed".
 - available: an available update (ie. "drupal/core 11.1.0 => 11.1.2").
