@@ -9,8 +9,11 @@ operations.t - Tests GenoRing running mode detection and module hook execution.
 =head1 DESCRIPTION
 
 Verifies that:
-- GetState() reads the running mode from the main container profiles instead of
-  the current process environment;
+- GetState() and GetRunningMode() read the running mode from the main container
+  profiles instead of the current process environment, and GetRunningMode()
+  ignores non-running secondary containers;
+- PrepareOperations() keeps the running mode when a secondary container is not
+  running;
 - "disable" container hooks of a disabled module are run on services that
   remain enabled but not on the services of the disabled module;
 - local hooks inherit the current environment, overridden by module
@@ -27,7 +30,7 @@ use File::Temp qw(tempdir);
 use FindBin;
 use lib "$FindBin::Bin/../../perllib";
 use Genoring;
-use Test::More tests => 13;
+use Test::More tests => 21;
 
 sub write_file {
   my ($path, $content) = @_;
@@ -71,6 +74,50 @@ open(my $null_fh, '>', \$output) or die "Cannot redirect output: $!";
   $profiles = 'backend';
   is(GetState('testproj'), 'running', 'Container states do not include the running mode');
   ok(!(grep { m/\bexec\b/ } @commands), 'Container states do not query profiles');
+}
+
+# GetRunningMode() only depends on the main container.
+{
+  local $ENV{'COMPOSE_PROJECT_NAME'} = 'testproj';
+  my $profiles = '';
+  my $main_state = 'running';
+  no warnings 'redefine';
+  local *Genoring::Run = sub {
+    my ($command) = @_;
+    return ($command =~ m/\bexec\b/)
+      ? $profiles
+      : "testproj running\ntestproj-proxy running\ntestproj-extra exited\n";
+  };
+  local *Genoring::IsContainerRunning = sub {
+    return ('testproj' eq $_[0]) && $main_state ? ('id', $main_state, 'testproj', 'image') : ();
+  };
+  $profiles = 'prod';
+  is(GetState(), 'exited', 'Global state reports a non-running secondary container');
+  is(GetRunningMode(), 'running', 'Running mode ignores non-running secondary containers');
+  $profiles = 'backend';
+  is(GetRunningMode(), 'backend', 'Backend running mode is read from the main container');
+  $profiles = 'offline';
+  is(GetRunningMode(), 'offline', 'Offline running mode is read from the main container');
+  $main_state = 'exited';
+  is(GetRunningMode(), '', 'No running mode when the main container is not running');
+  $main_state = '';
+  is(GetRunningMode(), '', 'No running mode when the main container does not exist');
+}
+
+# PrepareOperations() keeps the running mode when a secondary container is
+# not running, so GenoRing is restarted after the operation.
+{
+  my @warnings;
+  no warnings 'redefine';
+  local *Genoring::GetRunningMode = sub { return 'running'; };
+  local *Genoring::GetState = sub { return 'exited'; };
+  local *Genoring::StopGenoring = sub {};
+  local *Genoring::ClearInternalCache = sub {};
+  local $SIG{__WARN__} = sub { push(@warnings, @_); };
+  local *STDOUT = $null_fh;
+  my $context = PrepareOperations(1);
+  is($context->{'current_mode'}, 'running', 'Operations keep the online mode despite a non-running secondary container');
+  ok((grep { m/Some GenoRing containers are not running/ } @warnings), 'A warning is issued for non-running secondary containers');
 }
 
 my $modules_dir = tempdir(CLEANUP => 1);

@@ -115,7 +115,7 @@ my @calls;
 no warnings 'redefine';
 local *Genoring::GetModules = sub { return ['cms', 'nohook', 'tool']; };
 local *Genoring::GetServices = sub { return {'cms' => 'cms'}; };
-local *Genoring::GetState = sub { return 'running'; };
+local *Genoring::GetRunningMode = sub { return 'running'; };
 local *Genoring::GetProjectName = sub { return 'testproj'; };
 local *Genoring::GetConfig = sub {
   return {

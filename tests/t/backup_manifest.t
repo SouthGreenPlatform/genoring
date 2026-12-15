@@ -138,7 +138,7 @@ ok(
   local $Genoring::VOLUMES_DIR = File::Spec->catdir($instance_dir, 'volumes');
   local $ENV{'GENORING_VOLUMES_DIR'} = $Genoring::VOLUMES_DIR;
   local *Genoring::IsInstalled = sub { return 0; };
-  local *Genoring::GetState = sub { return ''; };
+  local *Genoring::GetRunningMode = sub { return ''; };
   local *Genoring::GetModules = sub { return []; };
   local *Genoring::GetBackupVolumes = sub { return []; };
   local *Genoring::GetProjectName = sub { return 'testbackup'; };
@@ -182,7 +182,7 @@ ok(
   # A running GenoRing is prepared in backend mode and stopped before its
   # volumes are archived, then restarted in its original mode.
   my @events;
-  local *Genoring::GetState = sub { return 'offline'; };
+  local *Genoring::GetRunningMode = sub { return 'offline'; };
   local *Genoring::StartGenoring = sub { push(@events, 'start:' . ($_[0] // '')); };
   local *Genoring::StopGenoring = sub { push(@events, 'stop'); };
   local *Genoring::ApplyLocalHooks = sub { push(@events, "local:$_[0]"); return {}; };
@@ -205,7 +205,7 @@ ok(
 
   # The original mode is restored when the backup preparation fails.
   @events = ();
-  local *Genoring::GetState = sub { return 'running'; };
+  local *Genoring::GetRunningMode = sub { return 'running'; };
   local *Genoring::ApplyContainerHooks = sub {
     push(@events, "container:$_[0]");
     return {'genoring/pre-backup_genoring.sh' => 'hook failed'};
@@ -224,7 +224,7 @@ ok(
 
   # A stopped GenoRing is archived as is, without starting it.
   @events = ();
-  local *Genoring::GetState = sub { return ''; };
+  local *Genoring::GetRunningMode = sub { return ''; };
   {
     open(my $fake_stdout, '>', \$output) or die "Could not redirect output: $!";
     local *STDOUT = *$fake_stdout;

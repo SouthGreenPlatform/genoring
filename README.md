@@ -739,7 +739,8 @@ Report issues or support request on GenoRing Git issue queue at:
   ```
   You may set environment variable (genoring_genoring.env)
   DRUSH_EXCLUDE_CODE_PATHS to exclude problematic paths if you don't need to
-  backup them.
+  backup them (coma-separated, NO spaces, NO quotes).
+  ex.: DRUSH_EXCLUDE_CODE_PATHS=/data/myotherdata,/data/temp
 
 
 ## Authors and acknowledgment

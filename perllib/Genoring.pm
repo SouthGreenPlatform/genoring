@@ -25,7 +25,7 @@ GenerateDockerComposeFile GetConfig GetContainerName GetDiagosticLogs
 GetEnvironmentFiles GetEnvVariable GetLogs GetModuleAlternatives
 GetModuleConf GetModuleInfo GetModuleRealState GetModules GetModulesConfig
 GetModuleServices GetModuleVolumes GetOs GetProfile GetProjectName
-GetServices GetState GetStatus GetVolumeName GetVolumes ImportIntoVolume
+GetRunningMode GetServices GetState GetStatus GetVolumeName GetVolumes ImportIntoVolume
 HandleShellExecutionError InitGenoringUser InstallModule IsContainerRunning
 ListAlternatives ParseDependencies ParseVersion PerformContainerOperations
 PerformLocalOperations PrepareOperations Reinitialize RemoveDependencyFiles
@@ -75,7 +75,7 @@ our @EXPORT = qw(
   GetEnvironmentFiles GetEnvVariable GetLogs GetModuleAlternatives
   GetModuleConf GetModuleInfo GetModuleRealState GetModules GetModulesConfig
   GetModuleServices GetModuleVolumes GetOs GetProfile GetProjectName
-  GetServices GetState GetStatus GetVolumeName GetVolumes ImportIntoVolume
+  GetRunningMode GetServices GetState GetStatus GetVolumeName GetVolumes ImportIntoVolume
   HandleShellExecutionError InitGenoringUser InstallModule IsContainerRunning
   ListAlternatives ParseDependencies ParseVersion PerformContainerOperations
   PerformLocalOperations PrepareOperations Reinitialize RemoveDependencyFiles

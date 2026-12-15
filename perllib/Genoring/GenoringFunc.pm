@@ -828,6 +828,41 @@ sub GetState {
 
 =pod
 
+=head2 GetRunningMode
+
+B<Description>: Returns the running mode of the GenoRing instance, based on its
+main container only. Unlike GetState(), other containers that are not running
+(ie. a crashed or one-shot secondary container) do not hide the fact that
+GenoRing is serving its site. This must be used to know in which mode GenoRing
+must be put back after an operation.
+
+B<ArgsCount>: 0
+
+B<Return>: (string)
+
+'running' (online), 'backend' or 'offline' when the main container is running,
+an empty string otherwise.
+
+=cut
+
+sub GetRunningMode {
+  my (undef, $state) = IsContainerRunning($ENV{'COMPOSE_PROJECT_NAME'});
+  if (!$state || ($state !~ m/^running$/)) {
+    return '';
+  }
+  my $profiles = _GetRunningProfiles();
+  if ($profiles =~ m/\boffline\b/) {
+    return 'offline';
+  }
+  elsif ($profiles =~ m/\bbackend\b/) {
+    return 'backend';
+  }
+  return 'running';
+}
+
+
+=pod
+
 =head2 _GetRunningProfiles
 
 B<Description>: Returns the Docker Compose profiles used by the running GenoRing
@@ -4346,8 +4381,16 @@ sub PrepareOperations {
   # Clear caches.
   ClearInternalCache();
 
-  # Check if GenoRing is running or not.
-  $context->{'current_mode'} = GetState();
+  # Check if GenoRing is running or not. The running mode only depends on the
+  # main container: other non-running containers (ie. crashed or one-shot ones)
+  # must not prevent GenoRing from being restarted after the operation.
+  $context->{'current_mode'} = GetRunningMode();
+  if ($context->{'current_mode'}) {
+    my $global_state = GetState() || '';
+    if ($global_state !~ m/^(?:running|backend|offline)$/) {
+      warn "WARNING: Some GenoRing containers are not running (state: '$global_state'). GenoRing will be restarted in '" . $context->{'current_mode'} . "' mode after the operation.\n";
+    }
+  }
   $context->{'operation_mode'} = 'offline';
   if (('running' eq $context->{'current_mode'})
     || ('backend' eq $context->{'current_mode'})
@@ -5412,7 +5455,7 @@ sub _GetModulesToUpdate {
     return @$candidates;
   }
 
-  my $state = eval { GetState(); } || '';
+  my $state = eval { GetRunningMode(); } || '';
   my $containers_up = ($state =~ m/^(?:running|backend|offline)$/);
   my @checked_modules = sort keys(%expected_checks);
   print "Checking for available updates (" . join(', ', @checked_modules) . ")...\n";
@@ -8723,7 +8766,7 @@ sub Backup {
   # Backup GenoRing config.
   if (!$module) {
     # Check if GenoRing is running or not.
-    my $current_mode = GetState() || '';
+    my $current_mode = GetRunningMode() || '';
     my $was_running = ($current_mode =~ m/^(?:running|backend|offline)$/);
 
     eval {
@@ -8807,7 +8850,7 @@ sub Backup {
   }
   else {
     # Check if GenoRing is running or not.
-    my $current_mode = GetState();
+    my $current_mode = GetRunningMode();
     my $started_for_backup = 0;
     my $snapshot_stopped = 0;
 
@@ -8936,7 +8979,7 @@ sub Restore {
   }
 
   # Check if GenoRing is running or not.
-  my $current_mode = GetState();
+  my $current_mode = GetRunningMode() || '';
   my $mode = ('offline' eq $current_mode) ? 'offline' : 'backend';
 
   eval {
