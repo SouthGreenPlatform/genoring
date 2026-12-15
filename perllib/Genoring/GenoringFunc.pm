@@ -766,8 +766,10 @@ sub GetState {
     $state //= '';
   }
   else {
-    my $states = Run("$Genoring::DOCKER_COMPOSE_COMMAND ps --all --format \"{{.Names}} {{.State}}\" 2>&1");
-    my @lines = split(/\n+/, $states);
+    # Docker Compose warnings (ie. unset variables) are output on stderr and
+    # must not be parsed as container states.
+    my $states = Run("$Genoring::DOCKER_COMPOSE_COMMAND ps --all --format \"{{.Names}} {{.State}}\" 2>$Genoring::NULL");
+    my @lines = grep { !m/^\s*(?:WARN\[|time=|level=)/ } split(/\n+/, $states);
     if (@lines && ($lines[0] =~ m/^\s*Name\s+Command\s+State\s+Ports/)) {
       # Compatibility with unformatted output, re-format.
       # Skip headers.

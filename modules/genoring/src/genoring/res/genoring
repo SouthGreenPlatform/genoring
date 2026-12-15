@@ -918,7 +918,8 @@ command()
 # Display script help.
 print_help()
 {
-  printf "GenoRing platform v1.0 (using Drupal CMS)
+  cat <<'EOF'
+GenoRing platform v1.0 (using Drupal CMS)
 Syntax:
   ./genoring start
 
@@ -962,7 +963,8 @@ Available commands:
     Sets the site offline and displays a maintenance message.
   online:
     Sets the site back online.
-\n"
+
+EOF
 }
 
 ################################################################################

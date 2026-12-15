@@ -30,7 +30,7 @@ use File::Temp qw(tempdir);
 use FindBin;
 use lib "$FindBin::Bin/../../perllib";
 use Genoring;
-use Test::More tests => 21;
+use Test::More tests => 22;
 
 sub write_file {
   my ($path, $content) = @_;
@@ -93,6 +93,15 @@ open(my $null_fh, '>', \$output) or die "Cannot redirect output: $!";
   };
   $profiles = 'prod';
   is(GetState(), 'exited', 'Global state reports a non-running secondary container');
+  {
+    local *Genoring::Run = sub {
+      my ($command) = @_;
+      return ($command =~ m/\bexec\b/)
+        ? $profiles
+        : "time=\"2026-12-15T09:35:58Z\" level=warning msg=\"The \\\"X\\\" variable is not set.\"\ntestproj running\n";
+    };
+    is(GetState(), 'running', 'Docker Compose warnings are not parsed as container states');
+  }
   is(GetRunningMode(), 'running', 'Running mode ignores non-running secondary containers');
   $profiles = 'backend';
   is(GetRunningMode(), 'backend', 'Backend running mode is read from the main container');
